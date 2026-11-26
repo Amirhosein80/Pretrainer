@@ -1,10 +1,11 @@
 """Regression tests for the overfitting controls added in the fix branch."""
 
+import pytest
 import torch
 import torch.nn as nn
 
 from pretrainer.data.datasets import CUBDataModule
-from pretrainer.models.supervised import SupervisedModule
+from pretrainer.models import SupervisedModule
 
 
 class TinyStudent(nn.Module):
@@ -71,7 +72,26 @@ def test_finetune_module_can_mix_training_batches(monkeypatch):
     assert 0.0 <= accuracy.item() <= 1.0
 
 
-def test_layer_decay_gives_early_stages_a_lower_learning_rate():
+def test_mixup_accuracy_uses_the_mixed_target_and_a_distinct_metric(monkeypatch):
+    module = build_module(mixup_alpha=0.3, mix_prob=1.0)
+    images = torch.randn(4, 3, 8, 8)
+    soft_labels = torch.tensor(
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]
+    )
+    monkeypatch.setattr(module.mixup, "forward", lambda x, y: (x, soft_labels))
+
+    module.train()
+    module._reset_metrics()
+    module.training_step((images, torch.tensor([0, 1, 2, 0])), 0)
+
+    assert "train_mixed_acc" in module._metric_sums
+    assert "train_acc" not in module._metric_sums
+    expected = (module(images).argmax(-1) == soft_labels.argmax(-1)).float().mean()
+    actual = module._metric_sums["train_mixed_acc"] / module._metric_counts["train_mixed_acc"]
+    assert actual == pytest.approx(expected.item())
+
+
+def test_layer_decay_assigns_early_stages_a_lower_learning_rate():
     module = SupervisedModule(
         student=TinyStagedStudent(),
         num_classes=3,
@@ -83,13 +103,17 @@ def test_layer_decay_gives_early_stages_a_lower_learning_rate():
             "warmup_epochs": 0,
         },
     )
-    optimizer = module.configure_optimizers()["optimizer"]
-    lrs = [group["lr"] for group in optimizer.param_groups]
+    groups = module.configure_optimizers()["optimizer"].param_groups
 
-    assert len(lrs) >= 2
-    assert min(lrs) == min(lrs)
-    assert min(lrs) < max(lrs)
-    assert all(lr > 0 for lr in lrs)
+    def lr_for(parameter):
+        return next(
+            group["lr"] for group in groups
+            if any(param is parameter for param in group["params"])
+        )
+
+    assert lr_for(module.head[1].weight) == pytest.approx(0.01)
+    assert lr_for(module.student.backbone.layer0.weight) == pytest.approx(0.0005)
+    assert lr_for(module.student.backbone.layer1.weight) == pytest.approx(0.001)
 
 
 def test_freeze_backbone_excludes_backbone_from_optimizer():

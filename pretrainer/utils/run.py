@@ -1,7 +1,10 @@
-"""Logging, seeding, and run/checkpoint path helpers.
+"""Seeding, logging, and fixed checkpoint/log paths.
 
-One dataset shares a single ``output_dir/version_N`` folder: stage-1 logs and
-checkpoints at its root, stage-specific subfolders for finetune, probe and knn.
+Each experiment has one stable directory under ``outputs/``:
+
+    outputs/checkpoints/<experiment>/best.ckpt
+    outputs/checkpoints/<experiment>/last.ckpt
+    outputs/logs/<experiment>/metrics.csv
 """
 
 from __future__ import annotations
@@ -9,12 +12,14 @@ from __future__ import annotations
 import gc
 import logging
 import random
-import re
 import sys
 from pathlib import Path
 
 import numpy as np
 import torch
+
+ROOT = Path(__file__).resolve().parents[2]
+OUTPUTS = ROOT / "outputs"
 
 
 def get_logger(name):
@@ -34,12 +39,13 @@ def get_logger(name):
     return logger
 
 
-def set_seed(seed):
+def set_seed(seed, deterministic=False):
     """Seed Python, NumPy, PyTorch, and CUDA."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.benchmark = not deterministic
+    torch.backends.cudnn.deterministic = bool(deterministic)
     gc.collect()
     torch.set_float32_matmul_precision("high")
     if torch.cuda.is_available():
@@ -50,89 +56,54 @@ def set_seed(seed):
         torch.backends.cuda.enable_mem_efficient_sdp(True)
 
 
-def checkpoint_dir(config):
-    """Return the legacy checkpoint directory derived from ``output_dir``."""
-    return Path(config["output_dir"]) / "checkpoints"
+def experiment_name(config, stage=None, init=None):
+    """Return the fixed experiment name, with optional stage/init suffix."""
+    base = config["experiment"]
+    if stage == "finetune":
+        return f"{base}_finetune_{init or 'distilled'}"
+    if stage == "probe":
+        return f"{base}_probe"
+    return base
 
 
-def _version_number(path):
-    match = re.fullmatch(r"version_(\d+)", path.name)
-    return int(match.group(1)) if match else -1
+def checkpoint_dir(config, stage=None, init=None):
+    """Return ``outputs/checkpoints/<experiment>``."""
+    return OUTPUTS / "checkpoints" / experiment_name(config, stage, init)
 
 
-def _versions(output_dir):
-    return [
-        _version_number(path)
-        for path in Path(output_dir).glob("version_*")
-        if path.is_dir()
-    ]
+def log_dir(config, stage=None, init=None):
+    """Return ``outputs/logs/<experiment>``."""
+    return OUTPUTS / "logs" / experiment_name(config, stage, init)
 
 
-def next_run_version(output_dir):
-    return max(_versions(output_dir), default=-1) + 1
+def best_checkpoint_path(config, stage=None, init=None):
+    """Return the experiment's ``best.ckpt`` path."""
+    return checkpoint_dir(config, stage, init) / "best.ckpt"
 
 
-def latest_run_version(output_dir):
-    return max(_versions(output_dir), default=0)
+def last_checkpoint_path(config, stage=None, init=None):
+    """Return the experiment's ``last.ckpt`` path."""
+    return checkpoint_dir(config, stage, init) / "last.ckpt"
 
 
-def resolve_version(config, allocate=False):
-    """Choose the shared version for all stages of a run.
-
-    An explicit ``run.version`` wins; otherwise stage 1 allocates a new version
-    and later stages reuse the newest existing one.
-    """
-    explicit = config.get("run", {}).get("version")
-    if explicit is not None:
-        return int(explicit)
-    output_dir = Path(config["output_dir"])
-    return next_run_version(output_dir) if allocate else latest_run_version(output_dir)
+def ensure_experiment_dirs(config, stage=None, init=None):
+    """Create the fixed checkpoint and log directories."""
+    checkpoint_dir(config, stage, init).mkdir(parents=True, exist_ok=True)
+    log_dir(config, stage, init).mkdir(parents=True, exist_ok=True)
 
 
-def run_dir(config, version=None):
-    if version is None:
-        version = resolve_version(config, allocate=False)
-    return Path(config["output_dir"]) / f"version_{version}"
+def reset_metrics_log(config, stage=None, init=None):
+    """Start a fresh metrics CSV for a new training run."""
+    path = log_dir(config, stage, init) / "metrics.csv"
+    path.unlink(missing_ok=True)
 
 
-def _find_checkpoint(directory):
-    """Prefer ``last.ckpt``, then the newest ``epoch=*.ckpt`` in a directory."""
-    last_checkpoint = directory / "last.ckpt"
-    if last_checkpoint.exists():
-        return last_checkpoint
-    candidates = sorted(directory.glob("epoch=*.ckpt"))
-    return candidates[-1] if candidates else None
-
-
-def resolve_checkpoint(config):
-    """Return the KD checkpoint: own version first, then newest, then legacy dir."""
-    output_dir = Path(config["output_dir"])
-    preferred = f"version_{resolve_version(config, allocate=False)}"
-    version_dirs = sorted(
-        (path for path in output_dir.glob("version_*") if path.is_dir()),
-        key=lambda path: (path.name != preferred, -_version_number(path)),
-    )
-    directories = [path / "checkpoints" for path in version_dirs]
-    directories.append(checkpoint_dir(config))
-    for directory in directories:
-        found = _find_checkpoint(directory)
-        if found is not None:
-            return found
-    raise FileNotFoundError(f"No checkpoint found in {output_dir}.")
-
-
-def resolve_supervised_checkpoint(config, stage):
-    """Return the best stage-2 checkpoint (highest embedded ``val_acc``)."""
-    directory = run_dir(config) / stage / "checkpoints"
-    scored = []
-    for path in directory.glob("*.ckpt"):
-        match = re.search(r"val_acc=([0-9]*\.?[0-9]+)", path.name)
-        if match is not None:
-            scored.append((float(match.group(1)), path.stat().st_mtime, path))
-    if scored:
-        return max(scored, key=lambda item: (item[0], item[1]))[2]
-
-    found = _find_checkpoint(directory)
-    if found is not None:
-        return found
-    raise FileNotFoundError(f"No {stage} checkpoint found in {directory}.")
+def load_best_checkpoint(config, model=None, stage=None, init=None, map_location="cpu"):
+    """Load ``best.ckpt`` for an experiment and optionally load it into ``model``."""
+    path = best_checkpoint_path(config, stage, init)
+    checkpoint = torch.load(path, map_location=map_location, weights_only=False)
+    state_dict = checkpoint.get("state_dict", checkpoint)
+    if model is not None:
+        model.load_state_dict(state_dict)
+        return model
+    return state_dict

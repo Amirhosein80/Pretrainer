@@ -20,7 +20,7 @@ def apply_overrides(config, overrides):
     """
     for item in overrides or []:
         key, raw_value = item.split("=", 1)
-        keys = [part for part in key.strip().split(".") if part]
+        keys = key.split(".")
 
         node = config
         for part in keys[:-1]:

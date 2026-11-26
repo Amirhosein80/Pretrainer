@@ -1,25 +1,25 @@
-"""Tests for trainer construction, callbacks, and the training entry point."""
+"""Tests for trainer construction, checkpointing, and the training entry point."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytorch_lightning as pl
 import torch
 import torch.nn as nn
 import yaml
-from pytorch_lightning.callbacks import EarlyStopping, LearningRateMonitor, ModelCheckpoint
-from pytorch_lightning.loggers import CSVLogger
+from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
+import pretrainer.utils.run as run
+from pretrainer.engine.training import EpochCSVLogger, build_trainer, compile_module, train
 
-from pretrainer.engine.training import build_trainer, compile_module, train
 
-
-def make_config(output_dir, **overrides):
+def make_config(tmp_path, **overrides):
     """Build a minimal run configuration for the wiring tests."""
     values = {
-        "output_dir": str(output_dir),
+        "experiment": "demo",
         "data": {
             "dataset": "cub",
-            "root": str(output_dir / "images"),
-            "train_test_split_file": str(output_dir / "train_test_split.txt"),
+            "root": str(tmp_path / "images"),
+            "train_test_split_file": str(tmp_path / "train_test_split.txt"),
             "image_size": 256,
             "batch_size": 4,
             "num_workers": 0,
@@ -47,49 +47,46 @@ def make_config(output_dir, **overrides):
             "deterministic": False,
             "patience": 5,
         },
-        "checkpoint": {"save_last": False, "save_top_k": 0},
-        "compile": {"enabled": False},
     }
     values.update(overrides)
     return values
 
 
-def test_build_trainer_wires_checkpointing_and_callbacks(tmp_path):
-    config = make_config(tmp_path / "run")
-
+def test_build_trainer_wires_checkpointing_and_callbacks(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    config = make_config(tmp_path)
     trainer = build_trainer(config)
 
     checkpoint = next(cb for cb in trainer.callbacks if isinstance(cb, ModelCheckpoint))
     assert checkpoint.monitor == "val_loss"
     assert checkpoint.mode == "min"
-    assert str(checkpoint.dirpath) == str(tmp_path / "run" / "version_0" / "checkpoints")
-    assert (tmp_path / "run" / "version_0" / "checkpoints").is_dir()
+    assert checkpoint.filename == "best"
+    assert checkpoint.save_last is True
+    assert checkpoint.save_top_k == 1
+    assert str(checkpoint.dirpath) == str(tmp_path / "checkpoints" / "demo")
+    assert (tmp_path / "checkpoints" / "demo").is_dir()
 
     early_stopping = next(cb for cb in trainer.callbacks if isinstance(cb, EarlyStopping))
     assert early_stopping.monitor == "val_loss"
     assert early_stopping.patience == 5
-
-    lr_monitor = next(
-        cb for cb in trainer.callbacks if isinstance(cb, LearningRateMonitor)
-    )
-    assert lr_monitor.logging_interval == "epoch"
-    assert isinstance(trainer.logger, CSVLogger)
+    assert isinstance(trainer.logger, EpochCSVLogger)
+    assert Path(trainer.logger.log_dir) == tmp_path / "logs" / "demo"
 
 
-def test_build_trainer_increments_the_run_version(tmp_path):
-    config = make_config(tmp_path / "run")
+def test_build_trainer_reuses_the_same_fixed_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    config = make_config(tmp_path)
 
     first = build_trainer(config)
     second = build_trainer(config)
 
-    assert first.logger.log_dir == str(tmp_path / "run" / "version_0" / "logs")
-    assert second.logger.log_dir == str(tmp_path / "run" / "version_1" / "logs")
-    assert (tmp_path / "run" / "version_0" / "checkpoints").is_dir()
-    assert (tmp_path / "run" / "version_1" / "checkpoints").is_dir()
+    assert Path(first.logger.log_dir) == Path(second.logger.log_dir) == tmp_path / "logs" / "demo"
+    assert (tmp_path / "checkpoints" / "demo").is_dir()
 
 
-def test_build_trainer_uses_configured_early_stopping(tmp_path):
-    config = make_config(tmp_path / "run")
+def test_build_trainer_uses_configured_early_stopping(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    config = make_config(tmp_path)
     config["trainer"]["early_stopping"] = {
         "enabled": True,
         "monitor": "train_loss",
@@ -98,22 +95,24 @@ def test_build_trainer_uses_configured_early_stopping(tmp_path):
         "min_delta": 0.01,
     }
 
-    trainer = build_trainer(config)
+    early_stopping = next(
+        cb for cb in build_trainer(config).callbacks if isinstance(cb, EarlyStopping)
+    )
 
-    early_stopping = next(cb for cb in trainer.callbacks if isinstance(cb, EarlyStopping))
     assert early_stopping.monitor == "train_loss"
     assert early_stopping.mode == "min"
     assert early_stopping.patience == 3
     assert abs(early_stopping.min_delta) == 0.01
 
 
-def test_build_trainer_can_skip_early_stopping(tmp_path):
-    config = make_config(tmp_path / "run")
+def test_build_trainer_can_skip_early_stopping(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    config = make_config(tmp_path)
     config["trainer"]["early_stopping"] = {"enabled": False}
 
-    trainer = build_trainer(config)
-
-    assert not any(isinstance(cb, EarlyStopping) for cb in trainer.callbacks)
+    assert not any(
+        isinstance(cb, EarlyStopping) for cb in build_trainer(config).callbacks
+    )
 
 
 def test_compile_module_is_skipped_when_disabled():
@@ -138,6 +137,9 @@ def test_compile_module_compiles_the_whole_module(monkeypatch):
         return compiled
 
     monkeypatch.setattr(torch, "compile", fake_compile)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda index: SimpleNamespace(multi_processor_count=80)
+    )
     module = nn.Linear(2, 2)
 
     result = compile_module(module, {"enabled": True, "backend": "inductor"})
@@ -148,7 +150,8 @@ def test_compile_module_compiles_the_whole_module(monkeypatch):
 
 
 def test_train_builds_the_datamodule_and_module(monkeypatch, tmp_path):
-    config = make_config(tmp_path / "run")
+    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    config = make_config(tmp_path)
     created = {}
 
     class FakeDataModule:
@@ -182,18 +185,20 @@ def test_train_builds_the_datamodule_and_module(monkeypatch, tmp_path):
     assert isinstance(module, FakeModule)
     assert isinstance(datamodule, FakeDataModule)
     assert ckpt_path is None
-    assert (tmp_path / "run" / "version_0" / "checkpoints").is_dir()
+    assert (tmp_path / "checkpoints" / "demo").is_dir()
 
 
 def test_train_forwards_the_resume_checkpoint(monkeypatch, tmp_path):
-    config = make_config(tmp_path / "run", health={"enabled": False})
+    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    config = make_config(tmp_path)
     created = {}
 
     monkeypatch.setattr(
         "pretrainer.engine.training.build_pretrain_datamodule", lambda data_config: object()
     )
     monkeypatch.setattr(
-        "pretrainer.engine.training.KDPretrainModule", lambda **kwargs: SimpleNamespace(student=nn.Linear(2, 2))
+        "pretrainer.engine.training.KDPretrainModule",
+        lambda **kwargs: SimpleNamespace(student=nn.Linear(2, 2)),
     )
 
     def fake_fit(self, module, datamodule=None, ckpt_path=None):
@@ -201,14 +206,14 @@ def test_train_forwards_the_resume_checkpoint(monkeypatch, tmp_path):
 
     monkeypatch.setattr(pl.Trainer, "fit", fake_fit)
 
-    train(config, ckpt_path="runs/last.ckpt")
+    train(config, ckpt_path="outputs/checkpoints/demo/last.ckpt", resume=True)
 
-    assert created["ckpt_path"] == "runs/last.ckpt"
+    assert created["ckpt_path"] == "outputs/checkpoints/demo/last.ckpt"
 
 
 def test_yaml_config_round_trips(tmp_path):
     path = tmp_path / "config.yaml"
-    config = make_config(tmp_path / "run")
+    config = make_config(tmp_path)
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
 
     assert yaml.safe_load(path.read_text(encoding="utf-8")) == config

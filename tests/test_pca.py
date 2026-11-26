@@ -157,6 +157,25 @@ def test_pca_load_rejects_a_missing_file(tmp_path):
         PCATransform.load(tmp_path / "absent.pt")
 
 
+@pytest.mark.parametrize("features", [torch.empty(0, 8), torch.randn(1, 8)])
+def test_fit_rejects_empty_or_single_sample_banks(features):
+    with pytest.raises(ValueError, match="at least two"):
+        PCATransform.fit(features)
+
+
+@pytest.mark.parametrize("k", [0, -1, 9])
+def test_fit_rejects_invalid_component_counts(k):
+    with pytest.raises(ValueError, match="component count"):
+        PCATransform.fit(torch.randn(20, 8), k=k)
+
+
+@pytest.mark.parametrize("alpha,epsilon", [(-0.1, 1e-6), (1.2, 1e-6), (0.5, 0.0)])
+def test_whitening_validation_rejects_invalid_values(alpha, epsilon):
+    pca = PCATransform.fit(torch.randn(20, 8), k=4)
+    with pytest.raises(ValueError, match="whitening"):
+        pca.set_whitening(alpha, epsilon)
+
+
 # --------------------------------------------------------------- teacher helpers
 
 

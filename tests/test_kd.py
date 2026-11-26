@@ -7,7 +7,6 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from pytorch_lightning.loggers import CSVLogger
 from torch.utils.data import DataLoader, Dataset
 
 from pretrainer.engine.evaluate import (
@@ -18,10 +17,10 @@ from pretrainer.engine.evaluate import (
     linear_probe_accuracy,
     patch_gram_cosine,
 )
-from pretrainer.models.kd import KDPretrainModule
+from pretrainer.models import KDPretrainModule
 from pretrainer.models.losses import DistillLoss, gram_loss
 from pretrainer.models.pca import PCATransform
-from pretrainer.models.student import Student
+from pretrainer.models import Student
 
 
 class FakeTeacher(nn.Module):
@@ -255,7 +254,7 @@ def test_fit_logs_all_three_loss_components(tmp_path):
         max_epochs=1,
         accelerator="cpu",
         devices=1,
-        logger=CSVLogger(save_dir=str(tmp_path), name="logs"),
+        logger=False,
         enable_progress_bar=False,
         enable_checkpointing=False,
         enable_model_summary=False,
@@ -264,10 +263,9 @@ def test_fit_logs_all_three_loss_components(tmp_path):
     )
     trainer.fit(module, datamodule=TinyDataModule())
 
-    csv_files = sorted((tmp_path / "logs").glob("version_*/metrics.csv"))
-    header = csv_files[-1].read_text().splitlines()[0].split(",")
-    assert "train_loss" in header and "val_loss" in header
-    assert {"train/gram_loss", "train/rkd_d_loss", "train/rkd_a_loss"} <= set(header)
+    logged = trainer.callback_metrics
+    assert "train_loss" in logged and "val_loss" in logged
+    assert {"train_gram_loss", "train_rkd_d_loss", "train_rkd_a_loss"} <= set(logged)
 
 
 def test_load_checkpoint_ignores_frozen_teacher_weights(tmp_path):
@@ -281,6 +279,46 @@ def test_load_checkpoint_ignores_frozen_teacher_weights(tmp_path):
     other = build_module()
     other.load_checkpoint(path)
     torch.testing.assert_close(other.student.proj.weight, module.student.proj.weight)
+
+
+def test_strict_loading_accepts_student_only_and_ignores_teacher_keys():
+    module = build_module()
+    state = dict(module.state_dict())  # includes teacher.* by design
+    other = build_module()
+
+    result = other.load_state_dict(state, strict=True)
+
+    assert result.missing_keys == []
+    assert result.unexpected_keys == []
+    torch.testing.assert_close(other.student.proj.weight, module.student.proj.weight)
+
+
+def test_strict_loading_rejects_missing_student_parameter():
+    state = {k: v for k, v in build_module().state_dict().items() if not k.startswith("teacher.")}
+    del state["student.proj.weight"]
+
+    with pytest.raises(RuntimeError, match="Missing student keys"):
+        build_module().load_state_dict(state, strict=True)
+
+
+def test_strict_loading_rejects_unexpected_student_parameter():
+    state = {k: v for k, v in build_module().state_dict().items() if not k.startswith("teacher.")}
+    state["student.extra"] = torch.zeros(1)
+
+    with pytest.raises(RuntimeError, match="Unexpected student keys"):
+        build_module().load_state_dict(state, strict=True)
+
+
+def test_non_strict_loading_reports_only_student_incompatibilities():
+    state = {k: v for k, v in build_module().state_dict().items() if not k.startswith("teacher.")}
+    del state["student.proj.bias"]
+    state["student.extra"] = torch.zeros(1)
+
+    result = build_module().load_state_dict(state, strict=False)
+
+    assert result.missing_keys == ["student.proj.bias"]
+    assert result.unexpected_keys == ["student.extra"]
+    assert not any(key.startswith("teacher.") for key in result.missing_keys)
 
 
 # ---------------------------------------------------------------- pca branch
@@ -305,6 +343,14 @@ def test_pca_is_disabled_when_enabled_is_false(tmp_path):
     fit_module_pca(module)
     assert module.pca is None
     assert not (tmp_path / "pca.pt").exists()
+
+
+def test_invalid_feature_weight_is_rejected(tmp_path):
+    module = build_module(
+        pca={"path": str(tmp_path / "pca.pt"), "w_feature": -1.0}
+    )
+    with pytest.raises(ValueError, match="w_feature"):
+        fit_module_pca(module)
 
 
 def test_pca_branch_applies_configurable_whitening(tmp_path):
@@ -392,7 +438,7 @@ def test_pca_branch_logs_every_feature_component(tmp_path):
         max_epochs=1,
         accelerator="cpu",
         devices=1,
-        logger=CSVLogger(save_dir=str(tmp_path), name="logs"),
+        logger=False,
         enable_progress_bar=False,
         enable_checkpointing=False,
         enable_model_summary=False,
@@ -401,13 +447,12 @@ def test_pca_branch_logs_every_feature_component(tmp_path):
     )
     trainer.fit(module, datamodule=TinyDataModule())
 
-    csv_files = sorted((tmp_path / "logs").glob("version_*/metrics.csv"))
-    header = csv_files[-1].read_text().splitlines()[0].split(",")
+    logged = trainer.callback_metrics
     assert {
-        "train/feat_smooth_l1_loss",
-        "train/feat_cosine_loss",
-        "train/feature_loss",
-    } <= set(header)
+        "train_feat_smooth_l1_loss",
+        "train_feat_cosine_loss",
+        "train_feature_loss",
+    } <= set(logged)
 
 
 # ------------------------------------------------------------------ dataset
@@ -541,4 +586,55 @@ def test_evaluate_supervised_honors_max_images_and_restores_training_mode():
     metrics = evaluate_supervised(module, loader, max_images=6)
 
     assert metrics["num_images"] == 6
+    assert module.training is True
+
+
+class ConstantRelationModule(nn.Module):
+    """Return fixed feature shapes; relation values are injected by monkeypatch."""
+
+    device = torch.device("cpu")
+
+    def forward(self, x):
+        batch = x.shape[0]
+        zeros = torch.zeros(batch, 2)
+        patches = torch.zeros(batch, 3, 2)
+        return (zeros, patches), (zeros.clone(), patches.clone())
+
+
+def test_patch_gram_cosine_weights_batches_by_sample_count(monkeypatch):
+    module = ConstantRelationModule()
+    loader = [
+        (torch.randn(4, 3, 8, 8), torch.zeros(4)),
+        (torch.randn(2, 3, 8, 8), torch.zeros(2)),
+    ]
+
+    def fake_cosine(x, y, dim):
+        return torch.full((x.shape[0],), 1.0 if x.shape[0] == 4 else 0.0)
+
+    monkeypatch.setattr("pretrainer.engine.evaluate.F.cosine_similarity", fake_cosine)
+    monkeypatch.setattr(
+        "pretrainer.engine.evaluate.gram_loss",
+        lambda s, t: torch.tensor(0.0 if s.shape[0] == 4 else 1.0),
+    )
+
+    cls_cos, gram_cos = patch_gram_cosine(module, loader, batches=2)
+
+    assert cls_cos == pytest.approx(4 / 6)
+    assert gram_cos == pytest.approx(4 / 6)  # 1 - gram_loss: 1.0, then 0.0
+
+
+def test_evaluate_supervised_restores_training_mode_on_exception():
+    class Exploding(nn.Module):
+        device = torch.device("cpu")
+
+        def forward(self, x):
+            raise RuntimeError("boom")
+
+    module = Exploding()
+    module.train()
+    loader = [(torch.randn(2, 3, 8, 8), torch.zeros(2))]
+
+    with pytest.raises(RuntimeError, match="boom"):
+        evaluate_supervised(module, loader)
+
     assert module.training is True

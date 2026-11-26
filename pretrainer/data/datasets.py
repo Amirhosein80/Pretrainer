@@ -67,6 +67,28 @@ def protocol_splits(labels, indices, val_per_class, finetune_per_class, seed):
     )
 
 
+def resolve_validation_splits(labels, indices, config, seed):
+    """Return ``(val, pool, finetune)`` with an explicit validation policy.
+
+    An independent validation split is the default when ``val_per_class`` is set.
+    Reusing the training split as validation is only allowed when
+    ``allow_train_as_val`` is explicitly enabled in the data configuration.
+    """
+    val_per_class = config.get("val_per_class")
+    finetune_per_class = config.get("finetune_per_class")
+    pool_labels = [labels[index] for index in indices]
+    if val_per_class:
+        return protocol_splits(labels, indices, val_per_class, finetune_per_class, seed)
+    if not config.get("allow_train_as_val", False):
+        raise ValueError(
+            "Set data.val_per_class for an independent validation split, or set "
+            "data.allow_train_as_val=true to reuse training images as validation."
+        )
+    finetune_local = stratified_subset(pool_labels, finetune_per_class, seed=seed + 1)
+    shared = list(indices)
+    return shared, shared, [indices[i] for i in finetune_local]
+
+
 def build_train_transform(config):
     """Return the shared SEED-style training augmentation."""
     image_size = int(config["image_size"])
@@ -198,17 +220,9 @@ class TorchvisionDataModule(BasePretrainDataModule):
         seed = self.config.get("subset_seed", 123)
         val_per_class = self.config.get("val_per_class")
         all_indices = list(range(len(train_full)))
-        if val_per_class:
-            val_indices, pool_indices, finetune_indices = protocol_splits(
-                labels, all_indices, val_per_class,
-                self.config.get("finetune_per_class"), seed,
-            )
-        else:
-            val_indices, pool_indices = all_indices, all_indices
-            finetune_local = stratified_subset(
-                labels, self.config.get("finetune_per_class"), seed=seed + 1
-            )
-            finetune_indices = [all_indices[i] for i in finetune_local]
+        val_indices, pool_indices, finetune_indices = resolve_validation_splits(
+            labels, all_indices, self.config, seed
+        )
         self.val_indices = val_indices
         self.pool_indices = pool_indices
         self.finetune_indices = finetune_indices
@@ -284,21 +298,12 @@ class CUBDataModule(BasePretrainDataModule):
         eval_full = ImageFolder(self.config["root"], transform=self.valid_transform)
         train_indices, test_indices = self._split_indices(train_full)
 
-        labels = [train_full.targets[index] for index in train_indices]
         label_lookup = {index: train_full.targets[index] for index in train_indices}
         seed = self.config.get("subset_seed", 123)
         val_per_class = self.config.get("val_per_class")
-        finetune_per_class = self.config.get("finetune_per_class")
-        if val_per_class:
-            val_indices, pool_indices, finetune_indices = protocol_splits(
-                label_lookup, train_indices, val_per_class, finetune_per_class, seed
-            )
-        else:
-            val_indices, pool_indices = train_indices, train_indices
-            finetune_local = stratified_subset(
-                labels, finetune_per_class, seed=seed + 1
-            )
-            finetune_indices = [train_indices[i] for i in finetune_local]
+        val_indices, pool_indices, finetune_indices = resolve_validation_splits(
+            label_lookup, train_indices, self.config, seed
+        )
         self.val_indices = val_indices
         self.pool_indices = pool_indices
         self.finetune_indices = finetune_indices
@@ -348,27 +353,23 @@ class CIFAR100DataModule(BasePretrainDataModule):
         test_full = self._make_dataset(False, self.valid_transform)
 
         labels = [int(target) for target in train_full.targets]
-        val_indices = stratified_subset(
-            labels,
-            int(self.config.get("val_per_class", 100)),
-            seed=self.config.get("subset_seed", 123),
+        cifar_config = dict(self.config)
+        if "val_per_class" not in cifar_config and not cifar_config.get("allow_train_as_val"):
+            cifar_config["val_per_class"] = 100  # legacy CIFAR-100 default
+        seed = cifar_config.get("subset_seed", 123)
+        all_indices = list(range(len(labels)))
+        val_indices, train_pool, finetune_indices = resolve_validation_splits(
+            labels, all_indices, cifar_config, seed
         )
-        val_set = set(val_indices)
-        train_pool = [index for index in range(len(labels)) if index not in val_set]
 
         # Only the training view is subsampled; bank/validation keep every image.
         kept = stratified_subset(
             [labels[index] for index in train_pool],
-            self.config.get("per_class"),
-            seed=self.config.get("subset_seed", 123),
+            cifar_config.get("per_class"),
+            seed=seed,
         )
         self.subset_indices = [train_pool[index] for index in kept]
-        finetune_local = stratified_subset(
-            [labels[index] for index in train_pool],
-            self.config.get("finetune_per_class"),
-            seed=self.config.get("subset_seed", 123) + 1,
-        )
-        self.finetune_indices = [train_pool[index] for index in finetune_local]
+        self.finetune_indices = finetune_indices
         self.val_indices = val_indices
         self.pool_indices = train_pool
         active_indices = (

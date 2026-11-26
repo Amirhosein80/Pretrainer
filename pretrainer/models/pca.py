@@ -59,7 +59,13 @@ class PCATransform(nn.Module):
         data = torch.as_tensor(features, dtype=dtype)
         data = data.reshape(-1, data.shape[-1])
         n_samples, n_features = data.shape
+        if n_samples < 2:
+            raise ValueError("PCA needs at least two feature samples.")
         k = n_features if k is None else int(k)
+        if k <= 0 or k > n_features:
+            raise ValueError(
+                f"PCA component count must be in [1, {n_features}], got {k}."
+            )
 
         mean = data.mean(dim=0)
         # torch.linalg.svd returns Vh = V^T, so V_k = Vh[:k].T.
@@ -95,9 +101,14 @@ class PCATransform(nn.Module):
     @torch.no_grad()
     def set_whitening(self, alpha, epsilon=None):
         """Set the frozen ``(lambda_i + eps)^(-alpha / 2)`` scaling."""
-        if epsilon is not None:
-            self.whitening_epsilon = float(epsilon)
-        self.whitening_alpha = float(alpha)
+        alpha = float(alpha)
+        epsilon = self.whitening_epsilon if epsilon is None else float(epsilon)
+        if not 0.0 <= alpha <= 1.0:
+            raise ValueError(f"whitening_alpha must be in [0, 1], got {alpha}.")
+        if not epsilon > 0:
+            raise ValueError(f"whitening_epsilon must be positive, got {epsilon}.")
+        self.whitening_alpha = alpha
+        self.whitening_epsilon = epsilon
 
         # clamp_min keeps the denominator positive if round-off made an
         # eigenvalue slightly negative; the epsilon floor is already > 0.

@@ -1,87 +1,70 @@
-"""Tests for the checkpoint path helpers."""
+"""Tests for fixed checkpoint and log paths."""
 
-from pretrainer.utils.run import (
-    checkpoint_dir,
-    latest_run_version,
-    next_run_version,
-    resolve_checkpoint,
-    resolve_version,
-    run_dir,
-)
+import torch
+import torch.nn as nn
+
+import pretrainer.utils.run as run
 
 
-def make_config(output_dir, **overrides):
-    """Build a minimal configuration mapping with a merged output directory."""
-    return {"output_dir": str(output_dir), "checkpoint": {"save_top_k": 1, **overrides}}
+def make_config(name="demo"):
+    """Build a minimal configuration with a fixed experiment name."""
+    return {"experiment": name}
 
 
-def test_checkpoint_dir_is_derived_from_the_output_dir(tmp_path):
-    assert checkpoint_dir(make_config(tmp_path / "run")) == tmp_path / "run" / "checkpoints"
+def test_experiment_name_adds_stage_and_init_suffixes():
+    config = make_config("cub")
+    assert run.experiment_name(config) == "cub"
+    assert run.experiment_name(config, stage="finetune", init="distilled") == (
+        "cub_finetune_distilled"
+    )
+    assert run.experiment_name(config, stage="finetune", init="random") == (
+        "cub_finetune_random"
+    )
+    assert run.experiment_name(config, stage="probe") == "cub_probe"
 
 
-def test_resolve_checkpoint_prefers_last_ckpt(tmp_path):
-    checkpoint_path = tmp_path / "checkpoints"
-    checkpoint_path.mkdir()
-    (checkpoint_path / "epoch=01.ckpt").touch()
-    last = checkpoint_path / "last.ckpt"
-    last.touch()
+def test_checkpoint_and_log_dirs_are_fixed(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    config = make_config("cub")
 
-    assert resolve_checkpoint(make_config(tmp_path)) == last
-
-
-def test_resolve_checkpoint_falls_back_to_the_newest_epoch_ckpt(tmp_path):
-    checkpoint_path = tmp_path / "checkpoints"
-    checkpoint_path.mkdir()
-    (checkpoint_path / "epoch=01.ckpt").touch()
-    (checkpoint_path / "epoch=02.ckpt").touch()
-
-    assert resolve_checkpoint(make_config(tmp_path)) == checkpoint_path / "epoch=02.ckpt"
+    assert run.checkpoint_dir(config) == tmp_path / "checkpoints" / "cub"
+    assert run.log_dir(config) == tmp_path / "logs" / "cub"
+    assert run.best_checkpoint_path(config).name == "best.ckpt"
+    assert run.last_checkpoint_path(config).name == "last.ckpt"
 
 
-def test_resolve_checkpoint_prefers_the_newest_version(tmp_path):
-    older = tmp_path / "version_1" / "checkpoints"
-    newer = tmp_path / "version_3" / "checkpoints"
-    older.mkdir(parents=True)
-    newer.mkdir(parents=True)
-    (older / "last.ckpt").touch()
-    (newer / "epoch=02.ckpt").touch()
+def test_ensure_experiment_dirs_creates_both_directories(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    config = make_config("cub")
+    run.ensure_experiment_dirs(config)
 
-    assert resolve_checkpoint(make_config(tmp_path)) == newer / "epoch=02.ckpt"
+    assert (tmp_path / "checkpoints" / "cub").is_dir()
+    assert (tmp_path / "logs" / "cub").is_dir()
 
 
-def test_resolve_checkpoint_falls_back_to_legacy_layout(tmp_path):
-    legacy = tmp_path / "checkpoints"
-    legacy.mkdir()
-    last = legacy / "last.ckpt"
-    last.touch()
+def test_reset_metrics_log_removes_the_csv(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    config = make_config("cub")
+    run.ensure_experiment_dirs(config)
+    metrics = run.log_dir(config) / "metrics.csv"
+    metrics.write_text("epoch\n0\n", encoding="utf-8")
 
-    assert resolve_checkpoint(make_config(tmp_path)) == last
+    run.reset_metrics_log(config)
 
-
-def test_resolve_checkpoint_raises_without_checkpoints(tmp_path):
-    import pytest
-
-    with pytest.raises(FileNotFoundError, match="No checkpoint found"):
-        resolve_checkpoint(make_config(tmp_path))
+    assert not metrics.exists()
 
 
-def test_run_version_allocation_and_reuse(tmp_path):
-    assert next_run_version(tmp_path) == 0
-    assert latest_run_version(tmp_path) == 0
+def test_load_best_checkpoint_loads_the_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    config = make_config("cub")
+    directory = run.checkpoint_dir(config)
+    directory.mkdir(parents=True)
+    layer = nn.Linear(2, 2)
+    torch.save({"state_dict": layer.state_dict()}, directory / "best.ckpt")
 
-    config = make_config(tmp_path)
-    assert resolve_version(config, allocate=True) == 0
-    assert run_dir(config, 0) == tmp_path / "version_0"
+    model = nn.Linear(2, 2)
+    loaded = run.load_best_checkpoint(config, model=model)
 
-    (tmp_path / "version_0").mkdir()
-    (tmp_path / "version_2").mkdir()
-    assert next_run_version(tmp_path) == 3
-    assert latest_run_version(tmp_path) == 2
-    assert resolve_version(config) == 2
-
-
-def test_explicit_version_overrides_allocation(tmp_path):
-    config = {"output_dir": str(tmp_path), "run": {"version": 7}}
-
-    assert resolve_version(config, allocate=True) == 7
-    assert run_dir(config) == tmp_path / "version_7"
+    assert loaded is model
+    for expected, actual in zip(layer.parameters(), model.parameters()):
+        assert torch.equal(expected, actual)

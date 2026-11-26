@@ -53,10 +53,10 @@ for the rest of the run.
    smaller values than cosine — raise `w_gram` accordingly when switching).
    `model.max_triplets` optionally
    caps RKD-A triplet sampling; `null` (default) uses all triplets.
-4. **Stage 1** — `KDPretrainModule` (`models/kd.py`): frozen teacher targets,
+4. **Stage 1** — `KDPretrainModule` (`models/models.py`): frozen teacher targets,
    no labels, AdamW + step-sized warmup/cosine schedule. The teacher is
    stripped from checkpoints.
-5. **Stage 2** — `SupervisedModule` (`models/supervised.py`): supervised CE
+5. **Stage 2** — `SupervisedModule` (`models/models.py`): supervised CE
    with label smoothing and the shared KD augmentation, plus torchvision MixUp,
    dropout, layer-wise LR decay / LP-FT, and early stopping. `mode="probe"`
    freezes the backbone for a head-only linear probe.
@@ -84,22 +84,20 @@ for the rest of the run.
 uv sync
 uv run python pipeline/train.py --config configs/kd_cub.yaml
 uv run python pipeline/evaluate.py --config configs/kd_cub.yaml --split test
-uv run python pipeline/finetune.py --config configs/kd_cub.yaml
+uv run python pipeline/finetune.py --config configs/kd_cub.yaml --init distilled
 uv run python pipeline/probe.py --config configs/kd_cub.yaml
-uv run python pipeline/test.py --config configs/kd_cub.yaml --stage finetune
+uv run python pipeline/test.py --config configs/kd_cub.yaml --stage finetune --init distilled
 uv run python pipeline/test.py --config configs/kd_cub.yaml --stage probe
 ```
 
 Swap `kd_cub.yaml` for `kd_dtd.yaml`, `kd_flowers102.yaml` or
-`kd_cifar100.yaml`. Resume stage 1 with
-`--resume runs/kd_cub/version_0/checkpoints/last.ckpt`.
+`kd_cifar100.yaml`. Resume stage 1 with `--resume`; it automatically uses `outputs/checkpoints/kd_cub/last.ckpt`.
 
 `pipeline/test.py` scores a saved stage-2 checkpoint on the official test
-split (full split, deterministic eval transform), without retraining. It picks
-the best `val_acc` checkpoint in `runs/kd_<dataset>/version_N/<stage>/checkpoints/`
-unless `--checkpoint` is given, and writes
-`runs/kd_<dataset>/version_N/<stage>/test_metrics.json`. Useful overrides:
-`--version`, `--device cpu|cuda`, `--max-images N`, `--output PATH`.
+split (full split, deterministic eval transform), without retraining. It loads
+`outputs/checkpoints/<experiment>/best.ckpt` automatically based on `--stage`
+and `--init`, and writes `outputs/logs/<experiment>/test_metrics.json`.
+Useful overrides: `--device cpu|cuda`, `--max-images N`.
 The stage-1 student has no supervised head, so its held-out transfer metrics
 remain in `pipeline/evaluate.py --split test`.
 
@@ -160,34 +158,34 @@ refuses to start otherwise, because there is no student projection head.
   relational objective.
 - `finetune` / `probe` — supervised stage-2 training and its regularization
   controls.
-- `evaluate` — `k`, `probe_steps`, `patch_batches`.
-- `diagnostics`, `trainer`, `checkpoint` — training and logging controls.
+- `trainer` — training controls; `experiment` names the fixed output directories.
+- `diagnostics` — optional train/validation gap warnings.
 - `compile` — `enabled` and `backend` for `torch.compile` on the full
   LightningModule. Metric logging stays outside the compiled graph, and
   Inductor's max-autotune GEMM path is disabled on GPUs with fewer than 68 SMs.
 
 ## Logged metrics
 
-Stage 1 logs `train_loss` / `val_loss` and the three components
-`train/{gram,rkd_d,rkd_a}_loss` (and their `val/` counterparts). With
-`model.pca` enabled it additionally logs the selected term as
-`train/feature_loss` plus the individual `train/feat_{smooth_l1,cosine}_loss`
-components. Stage 2 and the probe log `train_acc` / `val_acc`.
+`outputs/logs/<experiment>/metrics.csv` contains exactly one row per epoch:
+`epoch`, `learning_rate`, and the relevant `train_*` / `val_*` losses and
+accuracies. Stage 1 includes `gram`, `rkd_d`, `rkd_a`, and PCA feature
+components; Stage 2 and the probe include `train_acc` / `val_acc` (or
+`train_mixed_acc` when MixUp is active).
 
 `pipeline/evaluate.py` writes `eval_<split>.json` containing:
 `probe_full_{student,teacher_raw}`, `knn_full_{student,teacher_raw}`,
 `cls_cos`, `patch_gram_cos`, `num_images`.
 
-`pipeline/test.py` writes `<stage>/test_metrics.json` containing `num_images`,
-`test_loss` and `test_acc` for a saved finetune/probe checkpoint.
+`pipeline/test.py` writes `outputs/logs/<experiment>/test_metrics.json`
+containing `num_images`, `test_loss` and `test_acc`.
 
 ## Package layout
 
 ```text
 pretrainer/
 ├── data/       # datasets.py: CUB / DTD / Flowers102 / CIFAR-100 datamodules, SEED transforms
-├── engine/     # training.py (trainers, diagnostics, CSV logging) + evaluate.py
-├── models/     # teacher, student, losses, pca, kd, supervised
+├── engine/     # training.py (trainers, epoch CSV logging) + evaluate.py
+├── models/     # models.py (student, teacher, KD + supervised modules), losses.py, pca.py
 └── utils/      # config.py + run.py (logging, seeding, checkpoint paths)
 configs/        # kd_{cub,dtd,flowers102,cifar100}.yaml (PCA enabled by default)
 pipeline/       # train.py, evaluate.py, finetune.py, probe.py, test.py

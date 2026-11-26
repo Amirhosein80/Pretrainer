@@ -43,20 +43,18 @@ def test_apply_overrides_creates_missing_sections():
     }
 
 
-def test_every_dataset_config_enables_pca():
+def test_dataset_configs_keep_the_pca_experiment():
     configs = Path(__file__).resolve().parents[1] / "configs"
     for name in ("cub", "dtd", "flowers102", "cifar100"):
         config = load_config(configs / f"kd_{name}.yaml")
-        assert config["output_dir"] == f"runs/kd_{name}"
+        assert config["experiment"] == f"kd_{name}"
         assert config["model"]["teacher_model_id"] == "convnext_tiny.dinov3_lvd1689m"
         pca = config["model"]["pca"]
-        assert pca["enabled"] is True
         assert pca["path"] == f"runs/kd_{name}/pca.pt"
         assert pca["k"] == 512
         assert pca["feature"] == "cls"
         assert pca["fit_split"] in {"bank", "train"}
         assert pca["loss"] in {"smooth_l1", "cosine", "smooth_l1+cosine"}
         assert 0.0 <= pca["whitening_alpha"] <= 1.0
-        assert pca["whitening_epsilon"] > 0.0
-        assert "swa" not in config and "ema" not in config
-        assert "swa" not in config["finetune"] and "ema" not in config["finetune"]
+        assert "evaluate" not in config
+        assert "checkpoint" not in config

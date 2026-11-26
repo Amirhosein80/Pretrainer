@@ -1,47 +1,34 @@
-"""Test a trained stage-2 checkpoint on the official test split.
+"""Test a saved Stage-2 checkpoint on the official test split.
 
-The stage-1 KD student has no supervised head; its transfer protocol lives in
-``pipeline/evaluate.py``. This entry point scores the *classifiers* produced by
-``pipeline/finetune.py`` and ``pipeline/probe.py`` on the untouched official
-test split, without retraining or saving a new checkpoint.
+The checkpoint is selected automatically from the experiment name, stage, and
+initialization arm.
 
 Example
 -------
-uv run python pipeline/test.py --config configs/kd_cub.yaml --stage finetune
-uv run python pipeline/test.py --config configs/kd_cub.yaml --stage probe
+uv run python pipeline/test.py --config configs/kd_cub.yaml --stage finetune --init distilled
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 
 import torch
 
 from pretrainer.data.datasets import build_pretrain_datamodule
 from pretrainer.engine.evaluate import evaluate_supervised
-from pretrainer.models.student import Student
-from pretrainer.models.supervised import SupervisedModule
+from pretrainer.models import Student, SupervisedModule
 from pretrainer.utils.config import load_config
-from pretrainer.utils.run import get_logger, resolve_supervised_checkpoint, run_dir
+from pretrainer.utils.run import best_checkpoint_path, get_logger, log_dir
 
 logger = get_logger(__name__)
 
 _STAGES = ("finetune", "probe")
 
 
-def run_test(
-    config: dict,
-    stage: str = "finetune",
-    checkpoint_path=None,
-    device: str = "auto",
-    max_images: int | None = None,
-    output=None,
-) -> dict:
-    """Evaluate a saved finetune/probe checkpoint on the official test split."""
-    # Test images always come from the full official split with the
-    # deterministic eval transform, never from a training subset or augmentation.
+def run_test(config: dict, stage: str = "finetune", init: str = "distilled",
+             device: str = "auto", max_images: int | None = None) -> dict:
+    """Evaluate the experiment's best finetune/probe checkpoint on the test split."""
     eval_data = dict(config["data"])
     eval_data["per_class"] = None
     eval_data["stage"] = "eval"
@@ -49,9 +36,7 @@ def run_test(
     datamodule.setup()
     loader = datamodule.test_dataloader()
 
-    checkpoint = Path(checkpoint_path) if checkpoint_path is not None else (
-        resolve_supervised_checkpoint(config, stage)
-    )
+    checkpoint = best_checkpoint_path(config, stage=stage, init=init)
     logger.info("Testing %s checkpoint %s", stage, checkpoint)
     module = SupervisedModule.load_from_checkpoint(
         str(checkpoint), student=Student(), map_location="cpu"
@@ -60,12 +45,9 @@ def run_test(
     target = torch.device(
         device if device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
     )
-    module.to(target).eval()
-    metrics = evaluate_supervised(module, loader, max_images=max_images)
+    metrics = evaluate_supervised(module.to(target), loader, max_images=max_images)
 
-    output_path = Path(output) if output is not None else (
-        run_dir(config) / stage / "test_metrics.json"
-    )
+    output_path = log_dir(config, stage=stage, init=init) / "test_metrics.json"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
@@ -76,7 +58,7 @@ def run_test(
 
 
 def main(argv=None):
-    """Command-line entry point for held-out stage-2 evaluation."""
+    """Command-line entry point for held-out Stage-2 evaluation."""
     parser = argparse.ArgumentParser(
         description="Test a saved finetune/probe checkpoint on the official test split."
     )
@@ -85,26 +67,23 @@ def main(argv=None):
         "--stage", choices=_STAGES, default="finetune",
         help="Stage-2 checkpoint type (default: finetune).",
     )
-    parser.add_argument("--version", type=int, default=None, help="Run version folder to use.")
-    parser.add_argument("--checkpoint", default=None, help="Checkpoint (default: best/last).")
+    parser.add_argument(
+        "--init", choices=("distilled", "random"), default="distilled",
+        help="Initialization arm for finetune checkpoints (default: distilled).",
+    )
     parser.add_argument(
         "--device", default="auto",
         help="Torch device: auto, cpu, cuda, cuda:0, ... (default: auto).",
     )
     parser.add_argument("--max-images", type=int, default=None, help="Cap on evaluated images.")
-    parser.add_argument("--output", default=None, help="Override the metrics JSON path.")
     args = parser.parse_args(argv)
 
-    config = load_config(args.config)
-    if args.version is not None:
-        config.setdefault("run", {})["version"] = args.version
     run_test(
-        config,
+        load_config(args.config),
         stage=args.stage,
-        checkpoint_path=args.checkpoint,
+        init=args.init,
         device=args.device,
         max_images=args.max_images,
-        output=args.output,
     )
 
 

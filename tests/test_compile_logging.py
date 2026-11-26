@@ -7,9 +7,9 @@ import torch._dynamo
 import torch._inductor.config as inductor_config
 
 from pretrainer.engine.training import compile_module
-from pretrainer.models.base import CompiledLightningModule
-from pretrainer.models.kd import KDPretrainModule
-from pretrainer.models.supervised import SupervisedModule
+from pretrainer.models import CompiledLightningModule
+from pretrainer.models import KDPretrainModule
+from pretrainer.models import SupervisedModule
 
 
 def test_lightning_modules_disable_dynamo_for_metric_logging():

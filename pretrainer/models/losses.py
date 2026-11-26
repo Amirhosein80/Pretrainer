@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 _EPS = 1e-6
+_GRAM_MODES = {"cosine", "smooth_l1"}
+_FEATURE_MODES = {"smooth_l1", "cosine", "smooth_l1+cosine"}
+
+
+def _check_weight(value, name):
+    """Return a finite, non-negative loss weight."""
+    weight = float(value)
+    if not math.isfinite(weight) or weight < 0:
+        raise ValueError(f"{name} must be finite and non-negative, got {value}.")
+    return weight
 
 
 def gram_loss(student_tokens, teacher_tokens, mode="cosine"):
@@ -37,13 +49,25 @@ class DistillLoss(nn.Module):
         feature_alpha=0.5,
     ):
         super().__init__()
-        self.w_gram = float(w_gram)
-        self.w_rkd_d = float(w_rkd_d)
-        self.w_rkd_a = float(w_rkd_a)
+        self.w_gram = _check_weight(w_gram, "w_gram")
+        self.w_rkd_d = _check_weight(w_rkd_d, "w_rkd_d")
+        self.w_rkd_a = _check_weight(w_rkd_a, "w_rkd_a")
+        if gram_mode not in _GRAM_MODES:
+            raise ValueError(f"Unknown gram_mode {gram_mode!r}; use {sorted(_GRAM_MODES)}.")
+        if feature_mode not in _FEATURE_MODES:
+            raise ValueError(
+                f"Unknown feature_mode {feature_mode!r}; use {sorted(_FEATURE_MODES)}."
+            )
         self.gram_mode = gram_mode
-        self.max_triplets = max_triplets
+        self.max_triplets = None if max_triplets is None else int(max_triplets)
+        if self.max_triplets is not None and self.max_triplets <= 0:
+            raise ValueError(f"max_triplets must be positive, got {max_triplets}.")
         self.feature_mode = feature_mode
         self.feature_alpha = float(feature_alpha)
+        if not 0.0 <= self.feature_alpha <= 1.0:
+            raise ValueError(
+                f"feature_alpha must be in [0, 1], got {self.feature_alpha}."
+            )
 
     def _rkd_distance(self, student_cls, teacher_cls):
         """Distance-wise RKD: Huber on pairwise distances, each scaled by its mean."""
@@ -115,4 +139,6 @@ class DistillLoss(nn.Module):
             parts["rkd_d"] = self.w_rkd_d * self._rkd_distance(student_cls, teacher_cls)
         if self.w_rkd_a > 0 and batch >= 3:
             parts["rkd_a"] = self.w_rkd_a * self._rkd_angle(student_cls, teacher_cls)
+        if not parts:
+            return parts, student_cls.new_zeros((), dtype=student_cls.dtype)
         return parts, sum(parts.values())

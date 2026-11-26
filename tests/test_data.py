@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import pytest
 import torch
 import torchvision.transforms.v2 as transforms
 from PIL import Image
@@ -31,6 +32,8 @@ def make_config(root, **overrides):
         "drop_last": True,
         "mean": [0.485, 0.456, 0.406],
         "std": [0.229, 0.224, 0.225],
+        # Legacy configs reuse the full train split as validation explicitly.
+        "allow_train_as_val": True,
     }
     values.update(overrides)
     return values
@@ -358,6 +361,41 @@ def test_cub_finetune_stage_uses_the_disjoint_finetune_subset(tmp_path):
     assert datamodule.train_dataset.indices == datamodule.finetune_indices
     assert set(datamodule.train_dataset.indices).isdisjoint(datamodule.val_indices)
     assert set(datamodule.val_dataset.indices).isdisjoint(datamodule._bank_indices)
+
+
+def test_missing_validation_policy_is_rejected(tmp_path):
+    cub_root = make_cub_root(tmp_path)
+    config = make_cub_config(cub_root)
+    config.pop("allow_train_as_val")
+
+    with pytest.raises(ValueError, match="val_per_class"):
+        CUBDataModule(config).setup()
+
+
+def test_shared_validation_requires_an_explicit_flag(tmp_path):
+    cub_root = make_cub_root(tmp_path)
+    config = make_cub_config(cub_root, allow_train_as_val=True, finetune_per_class=2)
+
+    datamodule = CUBDataModule(config)
+    datamodule.setup()
+
+    assert datamodule.val_indices == datamodule.pool_indices
+    assert datamodule.val_indices == datamodule._bank_indices
+    assert set(datamodule.finetune_indices).issubset(set(datamodule.pool_indices))
+
+
+def test_torchvision_protocol_splits_are_disjoint(monkeypatch, tmp_path):
+    monkeypatch.setattr(datasets_module, "DTD", FakeTorchvisionDataset)
+    config = make_config(
+        tmp_path, dataset="dtd", val_per_class=1, finetune_per_class=2
+    )
+    datamodule = TorchvisionDataModule(config)
+    datamodule.setup()
+
+    assert set(datamodule.val_indices).isdisjoint(datamodule.pool_indices)
+    assert set(datamodule.val_indices).isdisjoint(datamodule.finetune_indices)
+    assert set(datamodule.finetune_indices).issubset(datamodule.pool_indices)
+    assert set(datamodule.val_indices).isdisjoint(datamodule._bank_indices)
 
 
 def test_torchvision_datamodule_subsets_training_but_keeps_full_validation(monkeypatch, tmp_path):

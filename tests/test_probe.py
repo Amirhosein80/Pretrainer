@@ -5,13 +5,12 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
+import pretrainer.utils.run as run
 from pretrainer.engine.training import build_trainer
-from pretrainer.models.supervised import SupervisedModule
+from pretrainer.models import SupervisedModule
 
 
 class TinyStudent(nn.Module):
-    """Tiny stand-in returning ``(cls [B, 6], tokens [B, 64, 6])``."""
-
     last_feature_dim = 6
 
     def __init__(self):
@@ -48,9 +47,6 @@ def build_module(**overrides):
     )
 
 
-# ------------------------------------------------------------------ module
-
-
 def test_probe_freezes_the_backbone_and_keeps_it_in_eval():
     module = build_module()
 
@@ -58,17 +54,14 @@ def test_probe_freezes_the_backbone_and_keeps_it_in_eval():
     assert all(p.requires_grad for p in module.head.parameters())
     assert not module.student.training
 
-    module.train()  # Lightning's train() must not flip the frozen backbone
+    module.train()
     assert module.student.training is False
     assert module.head.training
 
 
 def test_forward_pools_tokens_and_applies_the_head():
     module = build_module(num_classes=5)
-
-    logits = module(torch.randn(2, 3, 8, 8))
-
-    assert logits.shape == (2, 5)
+    assert module(torch.randn(2, 3, 8, 8)).shape == (2, 5)
 
 
 def test_probe_does_not_produce_backbone_gradients():
@@ -115,65 +108,54 @@ def test_probe_fit_logs_val_acc():
     assert 0.0 <= logged["val_acc"].item() <= 1.0
 
 
-# ----------------------------------------------------------------- trainer
-
-
 def probe_config(tmp_path):
     return {
-        "output_dir": str(tmp_path / "run"),
+        "experiment": "demo",
         "trainer": {"accelerator": "cpu", "devices": 1, "precision": "32-true"},
         "finetune": {"max_epochs": 9, "patience": 3},
         "probe": {"max_epochs": 2, "patience": 5, "gradient_clip_val": 1.0},
     }
 
 
-def test_build_finetune_trainer_reads_the_probe_section(tmp_path):
-    config = probe_config(tmp_path)
-
-    trainer = build_trainer(config, section="probe", tag="probe")
+def test_build_probe_trainer_uses_fixed_directories(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    trainer = build_trainer(probe_config(tmp_path), stage="probe")
 
     assert trainer.max_epochs == 2
     checkpoint = trainer.checkpoint_callback
     assert checkpoint.monitor == "val_acc"
     assert checkpoint.mode == "max"
-    assert str(checkpoint.dirpath) == str(
-        tmp_path / "run" / "version_0" / "probe" / "checkpoints"
-    )
+    assert str(checkpoint.dirpath) == str(tmp_path / "checkpoints" / "demo_probe")
     early_stopping = next(
         cb for cb in trainer.callbacks if isinstance(cb, pl.callbacks.EarlyStopping)
     )
     assert early_stopping.patience == 5
-    lr_monitor = next(
-        cb for cb in trainer.callbacks if isinstance(cb, pl.callbacks.LearningRateMonitor)
-    )
-    assert lr_monitor.logging_interval == "epoch"
 
 
-def test_probe_trainer_uses_configured_early_stopping(tmp_path):
+def test_probe_trainer_uses_configured_early_stopping(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
     config = probe_config(tmp_path)
     config["probe"]["early_stopping"] = {
-        "enabled": True,
-        "monitor": "val_loss",
-        "mode": "min",
-        "patience": 2,
-        "min_delta": 0.01,
+        "enabled": True, "monitor": "val_loss", "mode": "min", "patience": 2, "min_delta": 0.01
     }
 
-    trainer = build_trainer(config, section="probe", tag="probe")
-
     early_stopping = next(
-        cb for cb in trainer.callbacks if isinstance(cb, pl.callbacks.EarlyStopping)
+        cb for cb in build_trainer(config, stage="probe").callbacks
+        if isinstance(cb, pl.callbacks.EarlyStopping)
     )
+
     assert early_stopping.monitor == "val_loss"
     assert early_stopping.mode == "min"
     assert early_stopping.patience == 2
     assert abs(early_stopping.min_delta) == 0.01
 
 
-def test_probe_trainer_can_skip_early_stopping(tmp_path):
+def test_probe_trainer_can_skip_early_stopping(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
     config = probe_config(tmp_path)
     config["probe"]["early_stopping"] = {"enabled": False}
 
-    trainer = build_trainer(config, section="probe", tag="probe")
-
-    assert not any(isinstance(cb, pl.callbacks.EarlyStopping) for cb in trainer.callbacks)
+    assert not any(
+        isinstance(cb, pl.callbacks.EarlyStopping)
+        for cb in build_trainer(config, stage="probe").callbacks
+    )

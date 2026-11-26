@@ -3,8 +3,8 @@
 import torch
 import torch.nn as nn
 
-import pretrainer.models.teacher as teacher_module
-from pretrainer.models.teacher import DEFAULT_TEACHER_MODEL, DINOv3FeatureExtractor
+import pretrainer.models.models as model_module
+from pretrainer.models import DEFAULT_TEACHER_MODEL, DINOv3FeatureExtractor
 
 
 class FakeConvNext(nn.Module):
@@ -43,14 +43,14 @@ def test_convnext_teacher_loads_timm_hub_weights(monkeypatch):
         calls["model_name"] = name
         return fake
 
-    monkeypatch.setattr(teacher_module.timm, "create_model", fake_create_model)
+    monkeypatch.setattr(model_module.timm, "create_model", fake_create_model)
     monkeypatch.setattr(
-        teacher_module,
+        model_module,
         "hf_hub_download",
         lambda **kwargs: calls.update(kwargs) or "cached/model.safetensors",
     )
     monkeypatch.setattr(
-        teacher_module,
+        model_module,
         "load_checkpoint",
         lambda model, path, **kwargs: calls.setdefault("checkpoint", path),
     )
@@ -68,9 +68,9 @@ def test_convnext_teacher_loads_timm_hub_weights(monkeypatch):
 
 def test_convnext_teacher_uses_stride16_stage_for_patch_tokens(monkeypatch):
     fake = FakeConvNext()
-    monkeypatch.setattr(teacher_module.timm, "create_model", lambda *a, **k: fake)
-    monkeypatch.setattr(teacher_module, "hf_hub_download", lambda **k: "ckpt")
-    monkeypatch.setattr(teacher_module, "load_checkpoint", lambda *a, **k: None)
+    monkeypatch.setattr(model_module.timm, "create_model", lambda *a, **k: fake)
+    monkeypatch.setattr(model_module, "hf_hub_download", lambda **k: "ckpt")
+    monkeypatch.setattr(model_module, "load_checkpoint", lambda *a, **k: None)
 
     teacher = DINOv3FeatureExtractor("convnext_tiny.dinov3_lvd1689m")
     cls, patches = teacher(torch.randn(2, 3, 224, 224))

@@ -72,3 +72,31 @@ def test_cosine_is_stable_for_zero_vectors():
     assert torch.isfinite(loss)
     assert loss == pytest.approx(1.0, abs=1e-6)
     assert torch.isfinite(parts["smooth_l1"])
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"w_gram": -1.0},
+        {"w_rkd_d": float("nan")},
+        {"feature_alpha": 1.2},
+        {"gram_mode": "bad"},
+        {"feature_mode": "bad"},
+        {"max_triplets": 0},
+    ],
+)
+def test_invalid_loss_configuration_is_rejected(kwargs):
+    with pytest.raises(ValueError):
+        DistillLoss(**kwargs)
+
+
+def test_all_losses_disabled_returns_a_zero_tensor():
+    student_cls, student_patch = torch.randn(4, 6), torch.randn(4, 5, 3)
+    teacher_cls, teacher_patch = torch.randn(4, 8), torch.randn(4, 5, 9)
+    loss_fn = DistillLoss(w_gram=0.0, w_rkd_d=0.0, w_rkd_a=0.0)
+
+    parts, total = loss_fn(student_cls, student_patch, teacher_cls, teacher_patch)
+
+    assert parts == {}
+    assert isinstance(total, torch.Tensor)
+    assert total.item() == pytest.approx(0.0)
