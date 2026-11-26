@@ -48,36 +48,12 @@ class CompiledLightningModule(LightningModule):
 
     def __init__(self):
         super().__init__()
-        self._metric_sums = {}
-        self._metric_counts = {}
 
     @torch._dynamo.disable
     def log(self, name, value, *args, **kwargs):
         return super().log(name, value, *args, **kwargs)
 
-    def _reset_metrics(self):
-        self._metric_sums = {}
-        self._metric_counts = {}
-
-    def _reset_prefix(self, prefix):
-        for name in list(self._metric_sums):
-            if name.startswith(prefix):
-                del self._metric_sums[name]
-                del self._metric_counts[name]
-
-    def _accumulate(self, name, value, batch_size):
-        number = float(value.detach().cpu()) if torch.is_tensor(value) else float(value)
-        self._metric_sums[name] = self._metric_sums.get(name, 0.0) + number * batch_size
-        self._metric_counts[name] = self._metric_counts.get(name, 0) + batch_size
-
-    def _log_epoch_metrics(self):
-        for name, total in self._metric_sums.items():
-            self.log(
-                name,
-                total / max(self._metric_counts[name], 1),
-                on_step=False,
-                on_epoch=True,
-            )
+    def _log_learning_rate(self):
         optimizer = self.optimizers()
         if optimizer is not None:
             self.log(
@@ -395,16 +371,9 @@ class KDPretrainModule(CompiledLightningModule):
         ]
         return _IncompatibleKeys(missing, unexpected)
 
-    def on_train_epoch_start(self):
-        self._reset_metrics()
-
-    def on_validation_epoch_start(self):
-        if not self.trainer.sanity_checking:
-            self._reset_prefix("val_")
-
     def on_validation_epoch_end(self):
         if not self.trainer.sanity_checking:
-            self._log_epoch_metrics()
+            self._log_learning_rate()
 
     def _shared_step(self, batch, stage):
         x = batch[0]
@@ -416,9 +385,22 @@ class KDPretrainModule(CompiledLightningModule):
             return loss
 
         size = x.shape[0]
-        self._accumulate(f"{stage}_loss", loss, size)
+        self.log(
+            f"{stage}_loss",
+            loss,
+            on_step=False,
+            on_epoch=True,
+            batch_size=size,
+            prog_bar=stage != "test",
+        )
         for name, value in parts.items():
-            self._accumulate(f"{stage}_{name}_loss", value, size)
+            self.log(
+                f"{stage}_{name}_loss",
+                value,
+                on_step=False,
+                on_epoch=True,
+                batch_size=size,
+            )
         return loss
 
     def training_step(self, batch, batch_idx):
@@ -509,16 +491,9 @@ class SupervisedModule(CompiledLightningModule):
             pooled = F.dropout(pooled, p=self.dropout_p, training=self.training)
         return self.head(pooled)
 
-    def on_train_epoch_start(self):
-        self._reset_metrics()
-
-    def on_validation_epoch_start(self):
-        if not self.trainer.sanity_checking:
-            self._reset_prefix("val_")
-
     def on_validation_epoch_end(self):
         if not self.trainer.sanity_checking:
-            self._log_epoch_metrics()
+            self._log_learning_rate()
 
     def _shared_step(self, batch):
         """Return loss and accuracy against the labels used by the loss."""
@@ -543,8 +518,13 @@ class SupervisedModule(CompiledLightningModule):
             else "train_acc"
         )
         size = batch[0].shape[0]
-        self._accumulate("train_loss", loss, size)
-        self._accumulate(metric, accuracy, size)
+        self.log(
+            "train_loss", loss, on_step=False, on_epoch=True,
+            batch_size=size, prog_bar=True,
+        )
+        self.log(
+            metric, accuracy, on_step=False, on_epoch=True, batch_size=size
+        )
         return loss
 
     def validation_step(self, batch, batch_idx):
@@ -553,14 +533,21 @@ class SupervisedModule(CompiledLightningModule):
         if trainer is not None and trainer.sanity_checking:
             return loss
         size = batch[0].shape[0]
-        self._accumulate("val_loss", loss, size)
-        self._accumulate("val_acc", accuracy, size)
+        self.log(
+            "val_loss", loss, on_step=False, on_epoch=True,
+            batch_size=size, prog_bar=True,
+        )
+        self.log(
+            "val_acc", accuracy, on_step=False, on_epoch=True,
+            batch_size=size, prog_bar=True,
+        )
         return loss
 
     def test_step(self, batch, batch_idx):
         loss, accuracy = self._shared_step(batch)
-        self.log("test_loss", loss, on_step=False, on_epoch=True)
-        self.log("test_acc", accuracy, on_step=False, on_epoch=True)
+        size = batch[0].shape[0]
+        self.log("test_loss", loss, on_step=False, on_epoch=True, batch_size=size)
+        self.log("test_acc", accuracy, on_step=False, on_epoch=True, batch_size=size)
         return loss
 
     def _backbone_groups(self, backbone_params):

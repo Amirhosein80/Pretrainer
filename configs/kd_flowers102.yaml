@@ -14,7 +14,6 @@ data:
   std: [0.229, 0.224, 0.225]
   finetune_per_class: null
   subset_seed: 123
-  allow_train_as_val: true
 
 model:
   gram_mode: cosine

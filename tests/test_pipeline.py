@@ -82,8 +82,6 @@ def test_evaluate_cli_uses_best_checkpoint_and_fixed_output(monkeypatch, tmp_pat
 
     def fake_evaluate(module, datamodule, **kwargs):
         created["split"] = kwargs["split"]
-        created["max_images"] = kwargs["max_images"]
-        created["patch_batches"] = kwargs["patch_batches"]
         created["knn_k"] = kwargs["k"]
         created["probe_steps"] = kwargs["probe_steps"]
         return {"num_images": 4, "knn_full_student": 0.5, "probe_full_teacher_raw": 0.75}
@@ -100,8 +98,6 @@ def test_evaluate_cli_uses_best_checkpoint_and_fixed_output(monkeypatch, tmp_pat
     evaluate_pipeline.main([
         "--config", str(config_path),
         "--split", "test",
-        "--max-images", "500",
-        "--patch-batches", "2",
     ])
 
     assert created["setup"] is True
@@ -109,8 +105,6 @@ def test_evaluate_cli_uses_best_checkpoint_and_fixed_output(monkeypatch, tmp_pat
     assert created["model_config"]["max_epochs"] == 1
     assert created["checkpoint"] == tmp_path / "best.ckpt"
     assert created["split"] == "test"
-    assert created["max_images"] == 500
-    assert created["patch_batches"] == 2
     assert created["knn_k"] == 20
     assert created["probe_steps"] == 200
     output_path = tmp_path / "logs" / "demo" / "eval_test.json"
@@ -292,8 +286,8 @@ def test_test_cli_loads_best_checkpoint_on_the_test_split(monkeypatch, tmp_path)
             created["loaded"] = str(checkpoint)
             return nn.Module()
 
-    def fake_evaluate(module, loader, max_images=None):
-        created["evaluated"] = (loader, max_images)
+    def fake_evaluate(module, loader):
+        created["evaluated"] = loader
         return {"num_images": 4, "test_loss": 0.5, "test_acc": 0.75}
 
     monkeypatch.setattr(test_pipeline, "build_pretrain_datamodule", fake_factory)
@@ -308,13 +302,12 @@ def test_test_cli_loads_best_checkpoint_on_the_test_split(monkeypatch, tmp_path)
 
     test_pipeline.main([
         "--config", str(config_path), "--stage", "finetune", "--init", "random",
-        "--max-images", "50",
     ])
 
     assert created["setup"] is True
     assert data_configs[0]["per_class"] is None
     assert created["loaded"] == str(tmp_path / "finetune_random_best.ckpt")
-    assert created["evaluated"] == ("test-loader", 50)
+    assert created["evaluated"] == "test-loader"
     output = tmp_path / "logs" / "demo" / "test_metrics.json"
     assert json.loads(output.read_text(encoding="utf-8")) == {
         "num_images": 4, "test_loss": 0.5, "test_acc": 0.75,

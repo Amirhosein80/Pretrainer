@@ -27,7 +27,7 @@ _STAGES = ("finetune", "probe")
 
 
 def run_test(config: dict, stage: str = "finetune", init: str = "distilled",
-             device: str = "auto", max_images: int | None = None) -> dict:
+             device: str = "auto") -> dict:
     """Evaluate the experiment's best finetune/probe checkpoint on the test split."""
     eval_data = dict(config["data"])
     eval_data["per_class"] = None
@@ -45,7 +45,7 @@ def run_test(config: dict, stage: str = "finetune", init: str = "distilled",
     target = torch.device(
         device if device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
     )
-    metrics = evaluate_supervised(module.to(target), loader, max_images=max_images)
+    metrics = evaluate_supervised(module.to(target), loader)
 
     output_path = log_dir(config, stage=stage, init=init) / "test_metrics.json"
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -75,7 +75,6 @@ def main(argv=None):
         "--device", default="auto",
         help="Torch device: auto, cpu, cuda, cuda:0, ... (default: auto).",
     )
-    parser.add_argument("--max-images", type=int, default=None, help="Cap on evaluated images.")
     args = parser.parse_args(argv)
 
     run_test(
@@ -83,7 +82,6 @@ def main(argv=None):
         stage=args.stage,
         init=args.init,
         device=args.device,
-        max_images=args.max_images,
     )
 
 

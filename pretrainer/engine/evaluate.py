@@ -9,39 +9,23 @@ from pretrainer.models.losses import gram_loss
 
 
 @torch.no_grad()
-def collect_all(module, loader, max_images=None):
-    """Return ``(student_cls, teacher_cls, labels)`` on CPU, one row per image."""
+def collect_all(module, loader):
+    """Return ``(student_cls, teacher_cls, labels)`` for the complete loader."""
     s_cls, t_cls, ys = [], [], []
-    seen = 0
     for x, y in loader:
         x = x.to(module.device)
         (cls_s, _), (cls_t, _) = module(x)
         s_cls.append(cls_s.float().cpu())
         t_cls.append(cls_t.float().cpu())
         ys.append(y.cpu())
-        seen += x.size(0)
-        if max_images is not None and seen >= max_images:
-            break
-    cut = slice(None, max_images)
-    return (
-        torch.cat(s_cls)[cut],
-        torch.cat(t_cls)[cut],
-        torch.cat(ys)[cut],
-    )
+    return torch.cat(s_cls), torch.cat(t_cls), torch.cat(ys)
 
 
 @torch.no_grad()
-def patch_gram_cosine(module, loader, batches=20):
-    """Return sample-weighted CLS-distance and patch-Gram cosines.
-
-    The CLS term compares within-batch pairwise-distance structure (RKD-D
-    potential), since teacher and student CLS dimensions differ. Weighting by
-    batch size keeps a smaller final batch from counting as a full batch.
-    """
+def patch_gram_cosine(module, loader):
+    """Return sample-weighted CLS-distance and patch-Gram cosines over the full loader."""
     cls_total = gram_total = count = 0
-    for index, (x, _) in enumerate(loader):
-        if index >= batches:
-            break
+    for x, _ in loader:
         x = x.to(module.device)
         (cls_s, patch_s), (cls_t, patch_t) = module(x)
         s = cls_s.float()
@@ -117,8 +101,6 @@ def evaluate_module(
     module,
     datamodule,
     split="test",
-    max_images=None,
-    patch_batches=20,
     k=20,
     probe_steps=200,
 ):
@@ -127,8 +109,8 @@ def evaluate_module(
     was_training = module.training
     module.eval()
     try:
-        student, teacher, labels = collect_all(module, loader, max_images=max_images)
-        cls_cos, gram_cos = patch_gram_cosine(module, loader, batches=patch_batches)
+        student, teacher, labels = collect_all(module, loader)
+        cls_cos, gram_cos = patch_gram_cosine(module, loader)
         metrics = {
             "num_images": int(len(labels)),
             "cls_cos": cls_cos,
@@ -153,20 +135,14 @@ def evaluate_module(
 
 
 @torch.no_grad()
-def evaluate_supervised(module, loader, max_images=None):
-    """Loss and top-1 accuracy of a supervised module on ``loader``."""
+def evaluate_supervised(module, loader):
+    """Loss and top-1 accuracy over the complete ``loader``."""
     was_training = module.training
     module.eval()
     device = getattr(module, "device", None)
     loss_total = correct = total = 0
     try:
         for x, y in loader:
-            if max_images is not None:
-                remaining = max_images - total
-                if remaining <= 0:
-                    break
-                if x.size(0) > remaining:
-                    x, y = x[:remaining], y[:remaining]
             if device is not None:
                 x = x.to(device)
             logits = module(x)
@@ -176,8 +152,6 @@ def evaluate_supervised(module, loader, max_images=None):
             loss_total += loss.item() * batch
             correct += (logits.argmax(-1) == y).sum().item()
             total += batch
-            if max_images is not None and total >= max_images:
-                break
         return {
             "num_images": int(total),
             "test_loss": loss_total / total,

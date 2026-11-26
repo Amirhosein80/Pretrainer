@@ -144,12 +144,12 @@ refuses to start otherwise, because there is no student projection head.
   to N images per class and `finetune_per_class` does the same for stage 2
   (finetune and probe); `null` keeps the full official train split.
   The stratified subset draw is deterministic given the configuration.
-  Stage 2 reuses the same SEED train transform as stage 1; validation and the
-  evaluation bank are never subset. CIFAR-100 has no
-  official validation split, so `val_per_class` (default 100) rows per class
-  are held out from its 50k train split; 32×32 images are upscaled to
-  `image_size` (224 in the shipped configs) so the teacher patch grid matches
-  the student token grid.
+  Stage 2 reuses the same SEED train transform as stage 1. Validation and test
+  are never subset: each dataset gets one fixed, reproducible validation
+  partition from official train data, and the complete official test split is
+  used for final evaluation. The evaluation bank is taken only from the
+  training pool. CIFAR-100 32×32 images are upscaled to `image_size` (224) so
+  the teacher patch grid matches the student token grid.
 - `model` — `w_gram`, `w_rkd_d`, `w_rkd_a`, `gram_mode`, `max_triplets`,
   optimizer and frozen teacher settings. The `model.pca` block enables PCA
   feature distillation: `enabled`, `path` (artifact), `k`, `feature: cls`,

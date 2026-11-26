@@ -79,16 +79,25 @@ def test_mixup_accuracy_uses_the_mixed_target_and_a_distinct_metric(monkeypatch)
         [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]
     )
     monkeypatch.setattr(module.mixup, "forward", lambda x, y: (x, soft_labels))
+    logged = []
+    monkeypatch.setattr(
+        module,
+        "log",
+        lambda name, value, **kwargs: logged.append((name, value, kwargs)),
+    )
 
     module.train()
-    module._reset_metrics()
     module.training_step((images, torch.tensor([0, 1, 2, 0])), 0)
 
-    assert "train_mixed_acc" in module._metric_sums
-    assert "train_acc" not in module._metric_sums
+    names = [name for name, _, _ in logged]
+    assert "train_mixed_acc" in names
+    assert "train_acc" not in names
+    assert all(kwargs["on_step"] is False and kwargs["on_epoch"] is True
+               for _, _, kwargs in logged)
+    assert all(kwargs["batch_size"] == 4 for _, _, kwargs in logged)
     expected = (module(images).argmax(-1) == soft_labels.argmax(-1)).float().mean()
-    actual = module._metric_sums["train_mixed_acc"] / module._metric_counts["train_mixed_acc"]
-    assert actual == pytest.approx(expected.item())
+    mixed = next(value for name, value, _ in logged if name == "train_mixed_acc")
+    assert mixed == pytest.approx(expected)
 
 
 def test_layer_decay_assigns_early_stages_a_lower_learning_rate():

@@ -47,3 +47,6 @@ def main(argv=None):
     if ckpt_path:
         logger.info(f"Resuming from {ckpt_path}")
     train(config, ckpt_path=ckpt_path, resume=args.resume)
+
+if __name__ == "__main__":
+    main()

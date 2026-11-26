@@ -47,3 +47,15 @@ def test_logger_does_not_write_unfinished_epochs(tmp_path):
     logger.log_metrics({"train_loss": 1.0})
 
     assert not (Path(logger.log_dir) / "metrics.csv").exists()
+
+
+def test_write_all_flushes_buffered_epochs(tmp_path):
+    logger = EpochCSVLogger(save_dir=str(tmp_path), name="demo")
+    for epoch in (0, 1):
+        logger.start_epoch(epoch)
+        logger.log_metrics({"train_loss": float(epoch), "val_loss": float(epoch)})
+
+    logger.write_all()
+    rows = read_rows(Path(logger.log_dir) / "metrics.csv")
+
+    assert [row["epoch"] for row in rows] == ["0", "1"]

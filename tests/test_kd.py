@@ -509,11 +509,11 @@ def test_collect_all_pools_student_and_teacher_cls_features():
     module = build_module()
     loader = DataLoader(TinyPairDataset(), batch_size=4, shuffle=False)
 
-    student, teacher, labels = collect_all(module, loader, max_images=6)
+    student, teacher, labels = collect_all(module, loader)
 
-    assert student.shape == (6, 6)
-    assert teacher.shape == (6, 8)
-    assert labels.shape == (6,)
+    assert student.shape == (8, 6)
+    assert teacher.shape == (8, 8)
+    assert labels.shape == (8,)
 
 
 def test_patch_gram_cosine_returns_bounded_values():
@@ -521,7 +521,7 @@ def test_patch_gram_cosine_returns_bounded_values():
     module = build_module()
     loader = DataLoader(TinyPairDataset(), batch_size=4, shuffle=False)
 
-    cls_cos, gram_cos = patch_gram_cosine(module, loader, batches=1)
+    cls_cos, gram_cos = patch_gram_cosine(module, loader)
     assert -1.0 <= cls_cos <= 1.0
     assert 0.0 <= gram_cos <= 1.0
 
@@ -550,7 +550,7 @@ def test_evaluate_module_reports_the_full_bank_and_teacher_ceiling():
     torch.manual_seed(0)
     module = build_module()
     metrics = evaluate_module(
-        module, TinyDataModule(batch_size=4), split="val", patch_batches=1, probe_steps=25
+        module, TinyDataModule(batch_size=4), split="val", probe_steps=25
     )
 
     assert metrics["num_images"] == 8
@@ -576,16 +576,16 @@ def test_evaluate_supervised_reports_loss_accuracy_and_num_images():
     assert module.training is True  # original mode restored
 
 
-def test_evaluate_supervised_honors_max_images_and_restores_training_mode():
+def test_evaluate_supervised_uses_the_full_loader_and_restores_training_mode():
     torch.manual_seed(0)
     module = nn.Sequential(nn.Flatten(), nn.Linear(3 * 16 * 16, 2))
     module.device = torch.device("cpu")
     module.train()
     loader = DataLoader(TinyPairDataset(), batch_size=4)
 
-    metrics = evaluate_supervised(module, loader, max_images=6)
+    metrics = evaluate_supervised(module, loader)
 
-    assert metrics["num_images"] == 6
+    assert metrics["num_images"] == 8
     assert module.training is True
 
 
@@ -617,7 +617,7 @@ def test_patch_gram_cosine_weights_batches_by_sample_count(monkeypatch):
         lambda s, t: torch.tensor(0.0 if s.shape[0] == 4 else 1.0),
     )
 
-    cls_cos, gram_cos = patch_gram_cosine(module, loader, batches=2)
+    cls_cos, gram_cos = patch_gram_cosine(module, loader)
 
     assert cls_cos == pytest.approx(4 / 6)
     assert gram_cos == pytest.approx(4 / 6)  # 1 - gram_loss: 1.0, then 0.0

@@ -92,6 +92,11 @@ class EpochCSVLogger(Logger):
                 continue
             row[key] = float(value.detach().cpu()) if torch.is_tensor(value) else float(value)
 
+    def write_all(self):
+        """Write buffered epoch rows after all epoch-end metrics are available."""
+        for epoch in sorted(self._rows):
+            self.write_epoch(epoch)
+
     def write_epoch(self, epoch):
         row = self._rows.pop(epoch, None)
         if row is None:
@@ -128,9 +133,8 @@ class EpochLogger(pl.Callback):
     def on_train_epoch_start(self, trainer, pl_module):
         self.csv_logger.start_epoch(trainer.current_epoch)
 
-    def on_validation_end(self, trainer, pl_module):
-        if not trainer.sanity_checking:
-            self.csv_logger.write_epoch(trainer.current_epoch)
+    def on_fit_end(self, trainer, pl_module):
+        self.csv_logger.write_all()
 
 
 def build_trainer(config, stage=None, init=None, resume=False, with_checkpoint=True):

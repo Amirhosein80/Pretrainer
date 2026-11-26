@@ -15,7 +15,6 @@ data:
   crop_scale: [0.5, 1.0]
   finetune_per_class: 20
   subset_seed: 123
-  allow_train_as_val: true
 
 model:
   gram_mode: cosine

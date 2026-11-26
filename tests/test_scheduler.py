@@ -43,17 +43,6 @@ def test_warmup_steps_follow_the_epoch_fraction():
     assert scheduler._schedulers[1].T_max == 30
 
 
-def test_epoch_accumulation_weights_the_final_partial_batch():
-    model = TinyModel(warmup_epochs=0, max_epochs=1)
-    model._reset_metrics()
-    model._accumulate("train_loss", 10.0, 4)
-    model._accumulate("train_loss", 2.0, 1)
-
-    mean = model._metric_sums["train_loss"] / model._metric_counts["train_loss"]
-
-    assert mean == pytest.approx((10.0 * 4 + 2.0) / 5)
-
-
 def test_warmup_steps_are_capped_at_total_steps():
     model = TinyModel(warmup_epochs=2, max_epochs=2)
     model._trainer = SimpleNamespace(estimated_stepping_batches=1, datamodule=None)

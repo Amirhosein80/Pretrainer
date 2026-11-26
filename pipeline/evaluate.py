@@ -31,8 +31,6 @@ def main(argv=None):
         "--split", choices=("val", "test"), default="test",
         help="Split to evaluate (default: test).",
     )
-    parser.add_argument("--max-images", type=int, default=None, help="Cap on evaluated images.")
-    parser.add_argument("--patch-batches", type=int, default=20, help="Batches for cosine diagnostics.")
     parser.add_argument("--k", type=int, default=20, help="Neighbours for kNN transfer.")
     parser.add_argument("--probe-steps", type=int, default=200, help="LBFGS iterations for probes.")
     args = parser.parse_args(argv)
@@ -57,8 +55,6 @@ def main(argv=None):
         module,
         datamodule,
         split=args.split,
-        max_images=args.max_images,
-        patch_batches=args.patch_batches,
         k=args.k,
         probe_steps=args.probe_steps,
     )
@@ -69,3 +65,6 @@ def main(argv=None):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     logger.info(f"Evaluation metrics written to {output_path}")
+
+if __name__ == "__main__":
+    main()
