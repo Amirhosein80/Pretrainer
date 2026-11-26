@@ -1,0 +1,37 @@
+# Environments
+.venv/
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Runs and checkpoints
+runs/
+checkpoints/
+outputs/
+
+# Data
+/data/
+
+# Tooling caches
+.pytest_cache/
+.tox/
+.coverage
+uv.lock
+
+# Windows download metadata
+*.Zone.Identifier
+*:Zone.Identifier
+
+# Reference papers
+Papers/
+
+# Documentation (excluded from push by request)
+docs/
+
+# Notebooks (excluded from push by request)
+notebooks/
+
+# Archives
+*.zip

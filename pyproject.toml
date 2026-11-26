@@ -1,0 +1,77 @@
+[project]
+name = "pretrainer"
+dynamic = ["version"]
+description = "Self-supervised pretraining of neural networks with PyTorch Lightning."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "pretrainer contributors" }]
+keywords = [
+    "pretraining",
+    "self-supervised",
+    "pytorch",
+    "pytorch-lightning",
+    "deep-learning",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.2",
+    "pytorch-lightning>=2.2,<3",
+    "torchvision>=0.17",
+    "scipy>=1.10", # torchvision's Flowers102 loader reads .mat split files
+    "pillow>=10",
+    "PyYAML>=6.0",
+    "matplotlib>=3.8",
+    "triton-windows<3.8; sys_platform == 'win32' and python_version >= '3.11'",
+    "timm",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "pytest-cov>=5",
+    "tox>=4",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "pretrainer/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["pretrainer"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-cov>=5",
+    "tox>=4",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+# Windows uses the CUDA 13.2 build of PyTorch so that torch.compile can use
+# Triton. Other platforms keep resolving PyTorch from PyPI.
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132", marker = "sys_platform == 'win32'" }
+torchvision = { index = "pytorch-cu132", marker = "sys_platform == 'win32'" }

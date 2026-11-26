@@ -1,0 +1,135 @@
+# Relational distillation from a frozen ConvNeXt-Tiny DINOv3 teacher into a
+# CSPDarknet-small student on Flowers102.
+# Stage 1: patch-token Gram cosine + RKD distance + RKD angle (arXiv:1904.05068)
+# plus a PCA feature loss, refit automatically at every fit start.
+# No labels, no feature mixup. The full official train split is used for both
+# pretraining and validation; stage 2 is supervised-only.
+output_dir: runs/kd_flowers102
+
+data:
+  dataset: flowers102
+  root: data
+  image_size: 256
+  batch_size: 64
+  num_workers: 8
+  pin_memory: true
+  drop_last: true
+  download: false
+  # ImageNet normalization used by the DINOv3 timm encoder
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+  # SEED augmentation recipe (Fang et al., ICLR 2021, Appendix A.1.1).
+  crop_scale: [0.2, 1.0]
+  horizontal_flip_p: 0.5
+  color_jitter: [0.4, 0.4, 0.4, 0.1]
+  color_jitter_p: 0.5
+  grayscale_p: 0.2
+  gaussian_blur_sigma: [0.1, 2.0]
+  gaussian_blur_p: 0.5
+  # Optional per-class training subsets (null = full official train split).
+  per_class: null # stage-1 pretraining: max images per class
+  finetune_per_class: null # stage-2 finetune + probe: max images per class
+  subset_seed: 123 # seed for the reproducible stratified draw
+
+model:
+  gram_mode: cosine # cosine | smooth_l1 (both on normalized Gram matrices)
+  w_gram: 1.0 # patch-token Gram loss weight
+  w_rkd_d: 1.0 # RKD distance-wise loss weight
+  w_rkd_a: 2.0 # RKD angle-wise loss weight (official repo: dist 1, angle 2)
+  max_triplets: null # null = all triples, as in the official implementation
+  lr: 0.001
+  weight_decay: 0.05
+  warmup_epochs: 10
+  teacher_model_id: convnext_tiny.dinov3_lvd1689m
+  # Feature distillation on PCA coordinates. k must equal the student
+  # pooled dim (512) so Z_T and Z_S share a shape and no head is needed.
+  # The transform is refit on every trainer.fit() start and saved to path.
+  pca:
+    enabled: true
+    path: runs/kd_flowers102/pca.pt
+    k: 512
+    feature: cls
+    fit_split: bank
+    loss: smooth_l1+cosine
+    alpha: 0.5
+    w_feature: 1.0
+    whitening_alpha: 0.0
+    whitening_epsilon: 1.0e-6
+
+finetune: # Stage 2: supervised CE finetuning (no teacher KD)
+  ckpt_path: null
+  max_epochs: 20
+  warmup_epochs: 1
+  lr_head: 0.0005
+  backbone_lr_mult: 0.1
+  weight_decay: 0.1
+  label_smoothing: 0.1
+  # Overfitting controls: mixup + dropout + layer-wise LR decay (LP-FT).
+  dropout: 0.2
+  mixup_alpha: 0.2
+  mix_prob: 1.0
+  layer_decay: 0.75
+  freeze_backbone: false
+  gradient_clip_val: 5.0
+  patience: 4
+  early_stopping:
+    enabled: true
+    monitor: val_loss
+    mode: min
+    patience: 4
+    min_delta: 0.001
+probe: # Head-only probe on the frozen stage-1 features
+  ckpt_path: null
+  max_epochs: 15
+  warmup_epochs: 1
+  lr_head: 0.001
+  weight_decay: 0.1
+  label_smoothing: 0.05
+  dropout: 0.1
+  mixup_alpha: 0.2
+  mix_prob: 0.5
+  gradient_clip_val: 5.0
+  patience: 3
+  early_stopping:
+    enabled: true
+    monitor: val_loss
+    mode: min
+    patience: 3
+    min_delta: 0.001
+
+evaluate: # Transfer metrics from the full labeled train split
+  patch_batches: 20
+  k: 20
+  probe_steps: 200
+
+trainer:
+  max_epochs: 500
+  accelerator: gpu
+  devices: 1
+  precision: bf16-mixed
+  log_every_n_steps: 10
+  gradient_clip_val: 5.0
+  accumulate_grad_batches: 1
+  seed: 42
+  deterministic: false
+  patience: 25
+  early_stopping:
+    enabled: true
+    monitor: val_loss
+    mode: min
+    patience: 25
+    min_delta: 0.0002
+
+diagnostics: # Log the train/val gap that reveals overfitting
+  overfit_monitor: true
+  loss_gap_warn: 0.15
+  acc_gap_warn: 0.25
+
+checkpoint:
+  save_last: true
+  save_top_k: 1
+
+compile: # Compiles the whole LightningModule (requires CUDA)
+  enabled: true
+  backend: inductor
+  suppress_errors: true
