@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
+import yaml
+
 import pytorch_lightning as pl
 import torch
 from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
@@ -13,12 +15,9 @@ from pytorch_lightning.loggers import Logger
 from pretrainer.data.datasets import build_pretrain_datamodule
 from pretrainer.models import KDPretrainModule
 from pretrainer.utils.run import (
-    checkpoint_dir,
-    ensure_experiment_dirs,
-    experiment_name,
+    artifacts_dir,
     get_logger,
-    log_dir,
-    reset_metrics_log,
+    pca_path,
     set_seed,
 )
 
@@ -53,10 +52,11 @@ _PREFERRED_COLUMNS = [
 class EpochCSVLogger(Logger):
     """Logger that writes exactly one CSV row per completed epoch."""
 
-    def __init__(self, save_dir, name):
+    def __init__(self, log_directory, hparams_file=None):
         super().__init__()
-        self._name = name
-        self._save_dir = Path(save_dir) / name
+        self._name = "epoch_csv"
+        self._save_dir = Path(log_directory)
+        self._hparams_file = Path(hparams_file) if hparams_file is not None else None
         self._epoch = None
         self._rows = {}
 
@@ -76,8 +76,21 @@ class EpochCSVLogger(Logger):
     def log_dir(self):
         return str(self._save_dir)
 
-    def log_hyperparams(self, params):
-        pass
+    @property
+    def save_dir(self):
+        return str(self._save_dir)
+
+    def log_hyperparams(self, params, *args, **kwargs):
+        if self._hparams_file is None:
+            return
+        try:
+            params = dict(params)
+        except (TypeError, ValueError):
+            params = vars(params)
+        self._hparams_file.parent.mkdir(parents=True, exist_ok=True)
+        self._hparams_file.write_text(
+            yaml.safe_dump(params, sort_keys=False), encoding="utf-8"
+        )
 
     def start_epoch(self, epoch):
         self._epoch = int(epoch)
@@ -88,8 +101,13 @@ class EpochCSVLogger(Logger):
             return
         row = self._rows.setdefault(self._epoch, {"epoch": self._epoch})
         for key, value in metrics.items():
-            if key == "epoch" or key.endswith("_step"):
+            if key in {"epoch", "step"} or key.endswith("_step"):
                 continue
+            # Lightning exposes epoch aggregates as ``<name>_epoch`` when a
+            # metric is logged for both step and epoch. Store the bare name so
+            # the CSV always has stable train_*/val_* columns.
+            if key.endswith("_epoch"):
+                key = key.removesuffix("_epoch")
             row[key] = float(value.detach().cpu()) if torch.is_tensor(value) else float(value)
 
     def write_all(self):
@@ -98,29 +116,46 @@ class EpochCSVLogger(Logger):
             self.write_epoch(epoch)
 
     def write_epoch(self, epoch):
-        row = self._rows.pop(epoch, None)
+        row = self._rows.get(epoch)
         if row is None:
             return
         path = Path(self.log_dir) / "metrics.csv"
         path.parent.mkdir(parents=True, exist_ok=True)
 
-        write_header = not path.exists()
-        if not write_header:
+        write_header = not path.exists() or path.stat().st_size == 0
+        if write_header:
+            columns = [key for key in _PREFERRED_COLUMNS if key in row]
+            columns += sorted(key for key in row if key not in columns)
+        else:
             with path.open(encoding="utf-8", newline="") as handle:
                 reader = csv.DictReader(handle)
                 columns = list(reader.fieldnames or [])
-                if any(existing["epoch"] == str(epoch) for existing in reader):
-                    return
-            columns += [key for key in row if key not in columns]
-        else:
-            columns = [key for key in _PREFERRED_COLUMNS if key in row]
-            columns += sorted(key for key in row if key not in columns)
+                existing_rows = list(reader)
+            if any(existing.get("epoch") == str(epoch) for existing in existing_rows):
+                self._rows.pop(epoch, None)
+                return
+
+            missing = sorted(key for key in row if key not in columns)
+            if missing:
+                # Expand the header without losing old rows. Appending a wider
+                # row under an old header would corrupt the CSV.
+                columns += missing
+                temporary = path.with_name(f"{path.name}.tmp")
+                with temporary.open("w", encoding="utf-8", newline="") as handle:
+                    writer = csv.DictWriter(handle, fieldnames=columns)
+                    writer.writeheader()
+                    for existing in existing_rows:
+                        writer.writerow(
+                            {key: existing.get(key, "") for key in columns}
+                        )
+                temporary.replace(path)
 
         with path.open("a", encoding="utf-8", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=columns)
             if write_header:
                 writer.writeheader()
             writer.writerow({key: row.get(key, "") for key in columns})
+        self._rows.pop(epoch, None)
 
 
 class EpochLogger(pl.Callback):
@@ -137,8 +172,9 @@ class EpochLogger(pl.Callback):
         self.csv_logger.write_all()
 
 
-def build_trainer(config, stage=None, init=None, resume=False, with_checkpoint=True):
-    """Create a fixed-path Lightning trainer for stage 1 or a supervised stage."""
+def build_trainer(config, stage=None, init=None, *, checkpoint_directory,
+                  log_directory, hparams_file=None, resume=False, with_checkpoint=True):
+    """Create a Lightning trainer writing to the explicit version directories."""
     stage_config = config["trainer"] if stage is None else config[stage]
     runtime_config = config["trainer"] if stage is None else config.get("trainer", {})
 
@@ -159,20 +195,16 @@ def build_trainer(config, stage=None, init=None, resume=False, with_checkpoint=T
         trainer_options["log_every_n_steps"] = 20
         trainer_options["gradient_clip_val"] = stage_config.get("gradient_clip_val", 5.0)
 
-    ensure_experiment_dirs(config, stage, init)
-    if not resume:
-        reset_metrics_log(config, stage, init)
+    Path(checkpoint_directory).mkdir(parents=True, exist_ok=True)
+    Path(log_directory).mkdir(parents=True, exist_ok=True)
 
-    csv_logger = EpochCSVLogger(
-        save_dir=str(log_dir(config, stage, init).parent),
-        name=experiment_name(config, stage, init),
-    )
+    csv_logger = EpochCSVLogger(log_directory, hparams_file=hparams_file)
 
     callbacks = [EpochLogger(csv_logger)]
     if with_checkpoint:
         callbacks.append(
             ModelCheckpoint(
-                dirpath=checkpoint_dir(config, stage, init),
+                dirpath=str(checkpoint_directory),
                 filename="best",
                 save_last=True,
                 save_top_k=1,
@@ -243,8 +275,9 @@ def compile_module(module, compile_config=None):
     return compiled
 
 
-def train(config, ckpt_path=None, resume=False):
-    """Pretrain the KD module with the given configuration."""
+def train(config, version, ckpt_path=None, resume=False,
+          checkpoint_directory=None, log_directory=None, hparams_file=None):
+    """Pretrain the KD module inside an existing version folder."""
     set_seed(
         config["trainer"]["seed"],
         deterministic=config["trainer"].get("deterministic", False),
@@ -255,8 +288,17 @@ def train(config, ckpt_path=None, resume=False):
     datamodule = build_pretrain_datamodule(data_config)
     model_config = dict(config["model"])
     model_config.setdefault("max_epochs", config["trainer"]["max_epochs"])
-    module = compile_module(KDPretrainModule(**model_config), config.get("compile", {}))
+    module = compile_module(
+        KDPretrainModule(**model_config, pca_save_path=pca_path(config, version)),
+        config.get("compile", {}),
+    )
 
-    trainer = build_trainer(config, resume=resume)
+    trainer = build_trainer(
+        config,
+        checkpoint_directory=checkpoint_directory or artifacts_dir(config, version) / "checkpoints",
+        log_directory=log_directory or artifacts_dir(config, version) / "logs",
+        hparams_file=hparams_file,
+        resume=resume,
+    )
     trainer.fit(module, datamodule=datamodule, ckpt_path=ckpt_path)
     return trainer

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from pathlib import Path
 
 import timm
 import torch
@@ -212,9 +213,10 @@ class KDPretrainModule(CompiledLightningModule):
         teacher=None,
         student=None,
         pca=None,
+        pca_save_path=None,
     ):
         super().__init__()
-        self.save_hyperparameters(ignore=["teacher", "student"])
+        self.save_hyperparameters(ignore=["teacher", "student", "pca_save_path"])
 
         self.lr = lr
         self.weight_decay = float(weight_decay)
@@ -240,6 +242,7 @@ class KDPretrainModule(CompiledLightningModule):
         )
         self.pca = None
         self.w_feature = 0.0
+        self.pca_save_path = Path(pca_save_path) if pca_save_path is not None else None
 
     def on_fit_start(self):
         """Refit the teacher PCA from the datamodule and freeze it."""
@@ -276,7 +279,7 @@ class KDPretrainModule(CompiledLightningModule):
         self.loss_fn.feature_mode = config.get("loss", "smooth_l1+cosine")
         self.loss_fn.feature_alpha = float(config.get("alpha", 0.5))
 
-        path = config.get("path") or "pca.pt"
+        path = self.pca_save_path or Path("pca.pt")
         pca.save(path)
         ratio = getattr(pca, "explained_variance_ratio", None)
         explained = float(ratio.sum()) if ratio is not None else float("nan")

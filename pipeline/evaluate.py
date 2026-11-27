@@ -1,10 +1,10 @@
-"""Evaluate the stage-1 best checkpoint with the transfer protocol.
+"""Evaluate a versioned stage-1 best checkpoint with the transfer protocol.
 
-Metrics are written to ``outputs/logs/<experiment>/eval_<split>.json``.
+Metrics are written to ``runs/<experiment>/<version>/artifacts/knn/``.
 
 Example
 -------
-uv run python pipeline/evaluate.py --config configs/kd_cub.yaml --split val
+uv run python pipeline/evaluate.py --config configs/kd_cub.yaml --split val --version v002
 """
 
 from __future__ import annotations
@@ -18,15 +18,22 @@ from pretrainer.data.datasets import build_pretrain_datamodule
 from pretrainer.engine.evaluate import evaluate_module
 from pretrainer.models import KDPretrainModule
 from pretrainer.utils.config import load_config
-from pretrainer.utils.run import best_checkpoint_path, get_logger, log_dir
+from pretrainer.utils.run import (
+    best_checkpoint_path,
+    get_logger,
+    knn_dir,
+    resolve_version,
+    run_label,
+)
 
 logger = get_logger(__name__)
 
 
 def main(argv=None):
-    """Evaluate the student and teacher representations of the best checkpoint."""
+    """Evaluate the student and teacher representations of a versioned checkpoint."""
     parser = argparse.ArgumentParser(description="Evaluate a KD pretraining checkpoint.")
     parser.add_argument("--config", required=True, help="Path to a YAML configuration file.")
+    parser.add_argument("--version", default=None, help="Run version to evaluate.")
     parser.add_argument(
         "--split", choices=("val", "test"), default="test",
         help="Split to evaluate (default: test).",
@@ -36,8 +43,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
-    checkpoint_path = best_checkpoint_path(config)
-    logger.info(f"Evaluating {checkpoint_path} on the {args.split} split")
+    version = resolve_version(config["experiment"], args.version, interactive=True)
+    logger.info("Run: %s", run_label(config, version))
+    checkpoint_path = best_checkpoint_path(config, version)
+    logger.info("Evaluating %s on the %s split", checkpoint_path, args.split)
 
     eval_data = dict(config["data"])
     eval_data["per_class"] = None
@@ -61,10 +70,11 @@ def main(argv=None):
     for name, value in metrics.items():
         print(f"{name:>24}: {value:.4f}" if isinstance(value, float) else f"{name:>24}: {value}")
 
-    output_path = log_dir(config) / f"eval_{args.split}.json"
+    output_path = knn_dir(config, version) / f"eval_{args.split}.json"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    logger.info(f"Evaluation metrics written to {output_path}")
+    logger.info("Evaluation metrics written to %s", output_path)
+
 
 if __name__ == "__main__":
     main()

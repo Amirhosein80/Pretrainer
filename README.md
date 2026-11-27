@@ -67,7 +67,7 @@ for the rest of the run.
    `Z = (F - mean) @ V_k` on teacher CLS features (`torch.linalg.svd`, so
    `V_k = Vh[:k].T`) and saves `mean`, `V_k`, singular values and `k`.
    `KDPretrainModule.on_fit_start()` refits it from the datamodule on every
-   `trainer.fit()` (overwriting `model.pca.path`) and installs it as frozen
+   `trainer.fit()` (saving to the current version's PCA artifact) and installs it as frozen
    buffers; `Z_T` is compared with the student pooled embedding via
    `smooth_l1`, `cosine` or `smooth_l1+cosine` (`alpha` weights the SmoothL1
    term). An optional frozen factor
@@ -83,22 +83,40 @@ for the rest of the run.
 ```console
 uv sync
 uv run python pipeline/train.py --config configs/kd_cub.yaml
-uv run python pipeline/evaluate.py --config configs/kd_cub.yaml --split test
-uv run python pipeline/finetune.py --config configs/kd_cub.yaml --init distilled
-uv run python pipeline/probe.py --config configs/kd_cub.yaml
-uv run python pipeline/test.py --config configs/kd_cub.yaml --stage finetune --init distilled
-uv run python pipeline/test.py --config configs/kd_cub.yaml --stage probe
+uv run python pipeline/evaluate.py --config configs/kd_cub.yaml --split test --version v001
+uv run python pipeline/finetune.py --config configs/kd_cub.yaml --init distilled --version v001
+uv run python pipeline/finetune.py --config configs/kd_cub.yaml --init random --version v001
+uv run python pipeline/probe.py --config configs/kd_cub.yaml --version v001
+uv run python pipeline/test.py --config configs/kd_cub.yaml --stage finetune --init distilled --version v001
+uv run python pipeline/test.py --config configs/kd_cub.yaml --stage probe --version v001
 ```
 
-Swap `kd_cub.yaml` for `kd_dtd.yaml`, `kd_flowers102.yaml` or
-`kd_cifar100.yaml`. Resume stage 1 with `--resume`; it automatically uses `outputs/checkpoints/kd_cub/last.ckpt`.
+Each fresh `train.py` run creates a new version (`v001`, `v002`, ...). Every
+log, checkpoint, PCA artifact, config snapshot, and downstream result for that
+distillation run lives under the same version folder:
+
+```text
+runs/<experiment>/<version>/
+├── config.yaml
+├── hparams.yaml
+└── artifacts/
+    ├── pca/pca.pt
+    ├── logs/metrics.csv
+    ├── checkpoints/{best,last}.ckpt
+    ├── finetune/<init>/{checkpoints,logs,results.json,test_metrics.json}
+    ├── probe/{checkpoints,logs,test_metrics.json}
+    └── knn/eval_<split>.json
+```
+
+Downstream scripts ask for a version when `--version` is omitted (in a TTY),
+use the latest version with a warning in non-interactive contexts, and fail
+with the expected path if no version or checkpoint exists. Resume stage 1 with
+`--resume --version vNNN`; it continues from that version's `last.ckpt` and
+appends to its `metrics.csv`.
 
 `pipeline/test.py` scores a saved stage-2 checkpoint on the official test
-split (full split, deterministic eval transform), without retraining. It loads
-`outputs/checkpoints/<experiment>/best.ckpt` automatically based on `--stage`
-and `--init`, and writes `outputs/logs/<experiment>/test_metrics.json`.
-Useful overrides: `--device cpu|cuda`, `--max-images N`.
-The stage-1 student has no supervised head, so its held-out transfer metrics
+split (full split, deterministic eval transform), without retraining. The
+stage-1 student has no supervised head, so its held-out transfer metrics
 remain in `pipeline/evaluate.py --split test`.
 
 Any dotted config key can be overridden without editing YAML:
@@ -112,7 +130,7 @@ uv run python pipeline/train.py --config configs/kd_dtd.yaml \
 
 All four shipped configs have PCA enabled. The transform is refit from the
 configured `fit_split` at the start of every `trainer.fit()` and saved to
-`model.pca.path`; no separate fitting step is required. Run the three loss
+`runs/<experiment>/<version>/artifacts/pca/pca.pt`; no separate fitting step is required. Run the three loss
 variants on the same config (only `model.pca.loss` changes):
 
 ```console
@@ -132,10 +150,11 @@ uv run python pipeline/train.py --config configs/kd_${DATASET}.yaml \
 ```
 
 The transform is fitted automatically at the start of every `trainer.fit()`
-and saved to `model.pca.path`; there is no separate pre-fit step. `k` is
-`model.pca.k`, stored in the artifact with `mean`, `V_k` and the singular
-values, and **must equal the student pooled dimension (512)**; the KD module
-refuses to start otherwise, because there is no student projection head.
+and saved to `runs/<experiment>/<version>/artifacts/pca/pca.pt`; there is no
+separate pre-fit step. `k` is `model.pca.k`, stored in the artifact with
+`mean`, `V_k` and the singular values, and **must equal the student pooled
+dimension (512)**; the KD module refuses to start otherwise, because there is
+no student projection head.
 
 ## Configuration
 
@@ -152,13 +171,14 @@ refuses to start otherwise, because there is no student projection head.
   the teacher patch grid matches the student token grid.
 - `model` — `w_gram`, `w_rkd_d`, `w_rkd_a`, `gram_mode`, `max_triplets`,
   optimizer and frozen teacher settings. The `model.pca` block enables PCA
-  feature distillation: `enabled`, `path` (artifact), `k`, `feature: cls`,
+  feature distillation: `enabled`, `k`, `feature: cls`,
   `fit_split` (`bank`/`train`), `loss`, `alpha`, `w_feature`,
   `whitening_alpha`, `whitening_epsilon`. Set `enabled: false` for the plain
   relational objective.
 - `finetune` / `probe` — supervised stage-2 training and its regularization
   controls.
-- `trainer` — training controls; `experiment` names the fixed output directories.
+- `trainer` — training controls; the top-level `experiment` selects the run
+  directory under `runs/`.
 - `diagnostics` — optional train/validation gap warnings.
 - `compile` — `enabled` and `backend` for `torch.compile` on the full
   LightningModule. Metric logging stays outside the compiled graph, and
@@ -166,18 +186,19 @@ refuses to start otherwise, because there is no student projection head.
 
 ## Logged metrics
 
-`outputs/logs/<experiment>/metrics.csv` contains exactly one row per epoch:
+`runs/<experiment>/<version>/artifacts/logs/metrics.csv` contains exactly one row per epoch:
 `epoch`, `learning_rate`, and the relevant `train_*` / `val_*` losses and
 accuracies. Stage 1 includes `gram`, `rkd_d`, `rkd_a`, and PCA feature
 components; Stage 2 and the probe include `train_acc` / `val_acc` (or
 `train_mixed_acc` when MixUp is active).
 
-`pipeline/evaluate.py` writes `eval_<split>.json` containing:
+`pipeline/evaluate.py` writes `artifacts/knn/eval_<split>.json` containing:
 `probe_full_{student,teacher_raw}`, `knn_full_{student,teacher_raw}`,
 `cls_cos`, `patch_gram_cos`, `num_images`.
 
-`pipeline/test.py` writes `outputs/logs/<experiment>/test_metrics.json`
-containing `num_images`, `test_loss` and `test_acc`.
+`pipeline/test.py` writes `artifacts/<stage>/<init>/logs/test_metrics.json`
+containing `num_images`, `test_loss` and `test_acc`. `pipeline/finetune.py`
+also writes `results.json` beside it.
 
 ## Package layout
 
@@ -186,9 +207,10 @@ pretrainer/
 ├── data/       # datasets.py: CUB / DTD / Flowers102 / CIFAR-100 datamodules, SEED transforms
 ├── engine/     # training.py (trainers, epoch CSV logging) + evaluate.py
 ├── models/     # models.py (student, teacher, KD + supervised modules), losses.py, pca.py
-└── utils/      # config.py + run.py (logging, seeding, checkpoint paths)
+└── utils/      # config.py + run.py (seeding, versioned run paths)
 configs/        # kd_{cub,dtd,flowers102,cifar100}.yaml (PCA enabled by default)
 pipeline/       # train.py, evaluate.py, finetune.py, probe.py, test.py
+runs/           # versioned experiment outputs (gitignored)
 tests/          # pytest suite
 ```
 

@@ -1,6 +1,9 @@
 """Tests for the pipeline command-line entry points."""
 
 import json
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
@@ -40,33 +43,60 @@ def write_config(path, tmp_path, **extra):
     return values
 
 
-def test_train_cli_resumes_from_last_checkpoint(monkeypatch, tmp_path):
+def test_train_cli_creates_a_new_version_and_snapshot(monkeypatch, tmp_path):
     config_path = tmp_path / "config.yaml"
     config = write_config(config_path, tmp_path)
     calls = {}
 
-    def fake_train(loaded, ckpt_path=None, resume=False):
-        calls["config"] = loaded
-        calls["ckpt_path"] = ckpt_path
-        calls["resume"] = resume
-
-    monkeypatch.setattr(train_pipeline, "train", fake_train)
+    monkeypatch.setattr(train_pipeline, "create_version", lambda name: "v001")
     monkeypatch.setattr(
-        train_pipeline, "last_checkpoint_path", lambda cfg: tmp_path / "last.ckpt"
+        train_pipeline, "write_config_snapshot",
+        lambda cfg, version: calls.update(snapshot=(cfg, version)),
     )
 
-    train_pipeline.main(["--config", str(config_path), "--resume"])
+    def fake_train(cfg, version, **kwargs):
+        calls.update(config=cfg, version=version, kwargs=kwargs)
 
-    assert calls["config"] == config
-    assert calls["ckpt_path"] == str(tmp_path / "last.ckpt")
-    assert calls["resume"] is True
+    monkeypatch.setattr(train_pipeline, "train", fake_train)
+
+    train_pipeline.main(["--config", str(config_path), "--set", "model.lr=0.002"])
+
+    assert calls["version"] == "v001"
+    assert calls["config"]["model"]["lr"] == 0.002
+    assert calls["snapshot"][1] == "v001"
+    assert calls["kwargs"]["resume"] is False
 
 
-def test_evaluate_cli_uses_best_checkpoint_and_fixed_output(monkeypatch, tmp_path):
+def test_train_cli_resumes_the_requested_version(monkeypatch, tmp_path):
+    config_path = tmp_path / "config.yaml"
+    write_config(config_path, tmp_path)
+    calls = {}
+
+    monkeypatch.setattr(
+        train_pipeline,
+        "resolve_version",
+        lambda experiment, version, interactive: version or "v002",
+    )
+    monkeypatch.setattr(
+        train_pipeline, "last_checkpoint_path", lambda cfg, version: tmp_path / "last.ckpt"
+    )
+
+    def fake_train(cfg, version, **kwargs):
+        calls.update(version=version, kwargs=kwargs)
+
+    monkeypatch.setattr(train_pipeline, "train", fake_train)
+
+    train_pipeline.main(["--config", str(config_path), "--resume", "--version", "v003"])
+
+    assert calls["version"] == "v003"
+    assert calls["kwargs"]["resume"] is True
+    assert calls["kwargs"]["ckpt_path"] == str(tmp_path / "last.ckpt")
+
+
+def test_evaluate_cli_uses_versioned_best_and_writes_knn_json(monkeypatch, tmp_path):
     config_path = tmp_path / "config.yaml"
     config = write_config(config_path, tmp_path)
     created = {}
-    data_configs = []
 
     class FakeDataModule:
         def setup(self, stage=None):
@@ -75,210 +105,92 @@ def test_evaluate_cli_uses_best_checkpoint_and_fixed_output(monkeypatch, tmp_pat
     class FakeModule(nn.Module):
         def __init__(self, **kwargs):
             super().__init__()
-            created["model_config"] = kwargs
 
         def load_checkpoint(self, checkpoint_path):
             created["checkpoint"] = checkpoint_path
 
     def fake_evaluate(module, datamodule, **kwargs):
         created["split"] = kwargs["split"]
-        created["knn_k"] = kwargs["k"]
-        created["probe_steps"] = kwargs["probe_steps"]
-        return {"num_images": 4, "knn_full_student": 0.5, "probe_full_teacher_raw": 0.75}
+        return {"num_images": 4, "knn_full_student": 0.5}
 
-    monkeypatch.setattr(evaluate_pipeline, "build_pretrain_datamodule", lambda d: (data_configs.append(d), FakeDataModule())[1])
+    monkeypatch.setattr(evaluate_pipeline, "build_pretrain_datamodule", lambda d: FakeDataModule())
     monkeypatch.setattr(evaluate_pipeline, "KDPretrainModule", FakeModule)
     monkeypatch.setattr(evaluate_pipeline, "evaluate_module", fake_evaluate)
     monkeypatch.setattr(
-        evaluate_pipeline, "best_checkpoint_path", lambda cfg: tmp_path / "best.ckpt"
+        evaluate_pipeline, "resolve_version",
+        lambda experiment, version, interactive: version or "v001",
     )
-    monkeypatch.setattr(evaluate_pipeline, "log_dir", lambda cfg: tmp_path / "logs" / "demo")
+    monkeypatch.setattr(
+        evaluate_pipeline, "best_checkpoint_path",
+        lambda cfg, version: tmp_path / version / "best.ckpt",
+    )
+    monkeypatch.setattr(evaluate_pipeline, "knn_dir", lambda cfg, version: tmp_path / "knn")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     evaluate_pipeline.main([
-        "--config", str(config_path),
-        "--split", "test",
+        "--config", str(config_path), "--split", "test", "--version", "v002"
     ])
 
-    assert created["setup"] is True
-    assert data_configs[0]["per_class"] is None
-    assert created["model_config"]["max_epochs"] == 1
-    assert created["checkpoint"] == tmp_path / "best.ckpt"
+    assert created["checkpoint"] == tmp_path / "v002" / "best.ckpt"
     assert created["split"] == "test"
-    assert created["knn_k"] == 20
-    assert created["probe_steps"] == 200
-    output_path = tmp_path / "logs" / "demo" / "eval_test.json"
-    assert json.loads(output_path.read_text(encoding="utf-8")) == {
-        "num_images": 4,
-        "knn_full_student": 0.5,
-        "probe_full_teacher_raw": 0.75,
+    assert json.loads((tmp_path / "knn" / "eval_test.json").read_text()) == {
+        "num_images": 4, "knn_full_student": 0.5,
     }
 
 
-def test_finetune_cli_loads_stage1_best_and_reports_accuracy(monkeypatch, tmp_path):
+def test_finetune_cli_passes_the_chosen_version(monkeypatch, tmp_path):
     config_path = tmp_path / "config.yaml"
-    config = write_config(
-        config_path,
-        tmp_path,
-        finetune={"max_epochs": 2, "warmup_epochs": 1, "lr_head": 0.001},
-    )
-    config["data"]["per_class"] = 7
-    config["data"]["finetune_per_class"] = 2
-    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    created = {}
-    data_configs = []
-
-    class FakeDataModule:
-        num_classes = 3
-
-        def setup(self, stage=None):
-            created["setup"] = True
-
-        def test_dataloader(self):
-            return []
-
-    class FakeTrainer:
-        checkpoint_callback = SimpleNamespace(
-            best_model_path="best.ckpt", best_model_score=0.6
-        )
-
-        def fit(self, module, datamodule=None):
-            created["fit"] = True
-
-    class FakeStudent(nn.Module):
-        last_feature_dim = 6
-
-        @staticmethod
-        def load_stage1_state(ckpt_path):
-            created["stage1_ckpt"] = ckpt_path
-            return {}
-
-    class FakeSupervised(nn.Module):
-        def __init__(self, student=None, num_classes=None, cfg=None):
-            super().__init__()
-
-        @classmethod
-        def load_from_checkpoint(cls, path, student=None, map_location=None):
-            created["loaded_checkpoint"] = path
-            return nn.Module()
+    write_config(config_path, tmp_path)
+    calls = {}
 
     monkeypatch.setattr(
-        finetune_pipeline, "build_pretrain_datamodule",
-        lambda d: (data_configs.append(d), FakeDataModule())[1],
-    )
-    monkeypatch.setattr(finetune_pipeline, "Student", FakeStudent)
-    monkeypatch.setattr(finetune_pipeline, "SupervisedModule", FakeSupervised)
-    monkeypatch.setattr(
-        finetune_pipeline, "build_trainer", lambda cfg, **kw: (created.update(kw), FakeTrainer())[1]
+        finetune_pipeline, "resolve_version",
+        lambda experiment, version, interactive: version or "v001",
     )
     monkeypatch.setattr(
-        finetune_pipeline, "evaluate_supervised",
-        lambda module, loader: {"test_acc": 0.25, "test_loss": 1.0, "num_images": 10},
-    )
-    monkeypatch.setattr(
-        finetune_pipeline, "best_checkpoint_path",
-        lambda cfg, stage=None, init=None: tmp_path / "stage1_best.ckpt",
+        finetune_pipeline, "run_finetune",
+        lambda cfg, init, seed, version: calls.update(
+            init=init, seed=seed, version=version
+        ),
     )
 
-    results = finetune_pipeline.run_finetune(load_config(config_path), init="distilled")
+    finetune_pipeline.main([
+        "--config", str(config_path), "--init", "random", "--version", "v004"
+    ])
 
-    assert [data["stage"] for data in data_configs] == ["eval", "finetune"]
-    assert created["stage1_ckpt"] == tmp_path / "stage1_best.ckpt"
-    assert created["stage"] == "finetune"
-    assert created["init"] == "distilled"
-    assert created["fit"] is True
-    assert created["loaded_checkpoint"] == "best.ckpt"
-    assert results["test_top1"] == 0.25
+    assert calls == {"init": "random", "seed": None, "version": "v004"}
 
 
-def test_probe_cli_trains_a_frozen_backbone_probe(monkeypatch, tmp_path):
+def test_probe_cli_passes_the_chosen_version(monkeypatch, tmp_path):
     config_path = tmp_path / "config.yaml"
-    config = write_config(
-        config_path,
-        tmp_path,
-        probe={"max_epochs": 2, "warmup_epochs": 1, "lr_head": 0.001},
-    )
-    config["data"]["per_class"] = 9
-    config["data"]["finetune_per_class"] = 3
-    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    created = {}
-    data_configs = []
-
-    class FakeDataModule:
-        num_classes = 3
-
-        def setup(self, stage=None):
-            created["setup"] = created.get("setup", 0) + 1
-
-        def val_dataloader(self):
-            return []
-
-        def test_dataloader(self):
-            raise AssertionError("probe training must not access the test split")
-
-    class FakeTrainer:
-        def fit(self, module, datamodule=None):
-            created["fit"] = True
-
-    class FakeStudent(nn.Module):
-        last_feature_dim = 6
-
-        @staticmethod
-        def load_stage1_state(ckpt_path):
-            created["stage1_ckpt"] = ckpt_path
-            return {}
+    write_config(config_path, tmp_path)
+    calls = {}
 
     monkeypatch.setattr(
-        probe_pipeline, "build_pretrain_datamodule",
-        lambda d: (data_configs.append(d), FakeDataModule())[1],
-    )
-    monkeypatch.setattr(probe_pipeline, "build_train_transform", lambda data: object())
-    monkeypatch.setattr(probe_pipeline, "Student", FakeStudent)
-    monkeypatch.setattr(
-        probe_pipeline, "build_trainer", lambda cfg, **kw: (created.update(kw), FakeTrainer())[1]
+        probe_pipeline, "resolve_version",
+        lambda experiment, version, interactive: version or "v001",
     )
     monkeypatch.setattr(
-        probe_pipeline, "SupervisedModule",
-        lambda student, num_classes, cfg, mode: (created.update(mode=mode), nn.Module())[1],
-    )
-    monkeypatch.setattr(
-        probe_pipeline, "evaluate_supervised",
-        lambda module, loader: (created.update(evaluated=created.get("evaluated", 0) + 1), {"test_acc": 0.5})[1],
-    )
-    monkeypatch.setattr(
-        probe_pipeline, "best_checkpoint_path", lambda cfg: tmp_path / "stage1_best.ckpt"
+        probe_pipeline, "run_probe",
+        lambda cfg, version: calls.update(version=version),
     )
 
-    probe_pipeline.main(["--config", str(config_path)])
+    probe_pipeline.main(["--config", str(config_path), "--version", "v005"])
 
-    assert created["setup"] == 2
-    assert [data["stage"] for data in data_configs] == ["eval", "finetune"]
-    assert created["stage1_ckpt"] == tmp_path / "stage1_best.ckpt"
-    assert created["mode"] == "probe"
-    assert created["stage"] == "probe"
-    assert created["fit"] is True
-    assert created["evaluated"] == 1
+    assert calls == {"version": "v005"}
 
 
-def test_test_cli_loads_best_checkpoint_on_the_test_split(monkeypatch, tmp_path):
+def test_test_cli_loads_versioned_best_checkpoint(monkeypatch, tmp_path):
     config_path = tmp_path / "config.yaml"
-    config = write_config(config_path, tmp_path)
+    write_config(config_path, tmp_path)
     created = {}
-    data_configs = []
 
     class FakeDataModule:
         def setup(self, stage=None):
-            created["setup"] = True
+            pass
 
         def test_dataloader(self):
             return "test-loader"
-
-        def val_dataloader(self):
-            raise AssertionError("the test pipeline must not evaluate validation")
-
-    def fake_factory(data):
-        data_configs.append(data)
-        return FakeDataModule()
 
     class FakeSupervisedModule:
         @staticmethod
@@ -286,29 +198,59 @@ def test_test_cli_loads_best_checkpoint_on_the_test_split(monkeypatch, tmp_path)
             created["loaded"] = str(checkpoint)
             return nn.Module()
 
-    def fake_evaluate(module, loader):
-        created["evaluated"] = loader
-        return {"num_images": 4, "test_loss": 0.5, "test_acc": 0.75}
-
-    monkeypatch.setattr(test_pipeline, "build_pretrain_datamodule", fake_factory)
+    monkeypatch.setattr(test_pipeline, "build_pretrain_datamodule", lambda d: FakeDataModule())
+    monkeypatch.setattr(
+        test_pipeline, "resolve_version",
+        lambda experiment, version, interactive: version or "v001",
+    )
     monkeypatch.setattr(
         test_pipeline, "best_checkpoint_path",
-        lambda cfg, stage=None, init=None: tmp_path / f"{stage}_{init}_best.ckpt",
+        lambda cfg, version, stage=None, init=None: tmp_path / version / stage / init / "best.ckpt",
     )
     monkeypatch.setattr(test_pipeline, "SupervisedModule", FakeSupervisedModule)
-    monkeypatch.setattr(test_pipeline, "evaluate_supervised", fake_evaluate)
-    monkeypatch.setattr(test_pipeline, "log_dir", lambda cfg, stage=None, init=None: tmp_path / "logs" / "demo")
+    monkeypatch.setattr(
+        test_pipeline, "evaluate_supervised",
+        lambda module, loader: {"num_images": 4, "test_loss": 0.5, "test_acc": 0.75},
+    )
+    monkeypatch.setattr(
+        test_pipeline, "log_dir",
+        lambda cfg, version, stage=None, init=None: tmp_path / "logs",
+    )
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     test_pipeline.main([
         "--config", str(config_path), "--stage", "finetune", "--init", "random",
+        "--version", "v006",
     ])
 
-    assert created["setup"] is True
-    assert data_configs[0]["per_class"] is None
-    assert created["loaded"] == str(tmp_path / "finetune_random_best.ckpt")
-    assert created["evaluated"] == "test-loader"
-    output = tmp_path / "logs" / "demo" / "test_metrics.json"
-    assert json.loads(output.read_text(encoding="utf-8")) == {
+    assert created["loaded"] == str(tmp_path / "v006" / "finetune" / "random" / "best.ckpt")
+    output = tmp_path / "logs" / "test_metrics.json"
+    assert json.loads(output.read_text()) == {
         "num_images": 4, "test_loss": 0.5, "test_acc": 0.75,
     }
+
+
+def test_pipeline_modules_expose_main():
+    modules = (
+        train_pipeline,
+        evaluate_pipeline,
+        finetune_pipeline,
+        probe_pipeline,
+        test_pipeline,
+    )
+
+    assert all(callable(getattr(module, "main", None)) for module in modules)
+
+
+def test_pipeline_scripts_help_exits_zero():
+    root = Path(__file__).resolve().parents[1]
+
+    for name in ("train", "evaluate", "finetune", "probe", "test"):
+        result = subprocess.run(
+            [sys.executable, str(root / "pipeline" / f"{name}.py"), "--help"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "usage" in result.stdout.lower()

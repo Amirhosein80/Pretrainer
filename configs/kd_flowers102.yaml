@@ -26,7 +26,6 @@ model:
   warmup_epochs: 10
   teacher_model_id: convnext_tiny.dinov3_lvd1689m
   pca:
-    path: runs/kd_flowers102/pca.pt
     k: 512
     feature: cls
     fit_split: bank

@@ -8,8 +8,6 @@ __pycache__/
 
 # Runs and checkpoints
 runs/
-checkpoints/
-outputs/
 
 # Data
 /data/

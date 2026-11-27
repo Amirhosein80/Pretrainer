@@ -56,6 +56,7 @@ class FakeStudent(nn.Module):
 
 
 def build_module(**overrides):
+    pca_save_path = overrides.pop("pca_save_path", None)
     kwargs = dict(
         lr=1e-3,
         weight_decay=1e-4,
@@ -63,6 +64,7 @@ def build_module(**overrides):
         max_epochs=1,
         teacher=FakeTeacher(),
         student=FakeStudent(),
+        pca_save_path=pca_save_path,
     )
     kwargs.update(overrides)
     return KDPretrainModule(**kwargs)
@@ -325,7 +327,7 @@ def test_non_strict_loading_reports_only_student_incompatibilities():
 
 
 def test_pca_is_not_installed_before_fit_starts(tmp_path):
-    module = build_module(pca={"path": str(tmp_path / "pca.pt")})
+    module = build_module(pca={}, pca_save_path=str(tmp_path / "pca.pt"))
     assert module.pca is None
     assert not (tmp_path / "pca.pt").exists()
 
@@ -339,7 +341,7 @@ def test_module_without_pca_config_never_fits_it(tmp_path):
 
 
 def test_pca_is_disabled_when_enabled_is_false(tmp_path):
-    module = build_module(pca={"enabled": False, "path": str(tmp_path / "pca.pt")})
+    module = build_module(pca={"enabled": False}, pca_save_path=str(tmp_path / "pca.pt"))
     fit_module_pca(module)
     assert module.pca is None
     assert not (tmp_path / "pca.pt").exists()
@@ -347,7 +349,7 @@ def test_pca_is_disabled_when_enabled_is_false(tmp_path):
 
 def test_invalid_feature_weight_is_rejected(tmp_path):
     module = build_module(
-        pca={"path": str(tmp_path / "pca.pt"), "w_feature": -1.0}
+        pca={"w_feature": -1.0}, pca_save_path=str(tmp_path / "pca.pt")
     )
     with pytest.raises(ValueError, match="w_feature"):
         fit_module_pca(module)
@@ -356,11 +358,11 @@ def test_invalid_feature_weight_is_rejected(tmp_path):
 def test_pca_branch_applies_configurable_whitening(tmp_path):
     module = build_module(
         pca={
-            "path": str(tmp_path / "pca.pt"),
             "loss": "smooth_l1",
             "whitening_alpha": 0.7,
             "whitening_epsilon": 1.0e-3,
-        }
+        },
+        pca_save_path=str(tmp_path / "pca.pt"),
     )
     fit_module_pca(module)
     teacher_cls, _ = module._encode_target(make_batch())
@@ -374,7 +376,7 @@ def test_pca_branch_applies_configurable_whitening(tmp_path):
 def test_pca_is_refit_on_every_fit_and_overwrites_the_artifact(tmp_path):
     path = tmp_path / "pca.pt"
     module = build_module(
-        teacher=ConstantTeacher(1.0), pca={"path": str(path)}
+        teacher=ConstantTeacher(1.0), pca={}, pca_save_path=str(path)
     )
     loader = DataLoader(TinyPairDataset(), batch_size=4)
 
@@ -390,7 +392,7 @@ def test_pca_is_refit_on_every_fit_and_overwrites_the_artifact(tmp_path):
 
 
 def test_pca_branch_projects_the_teacher_to_the_student_shape(tmp_path):
-    module = build_module(pca={"path": str(tmp_path / "pca.pt")})
+    module = build_module(pca={}, pca_save_path=str(tmp_path / "pca.pt"))
     fit_module_pca(module)
     images = make_batch()
 
@@ -406,7 +408,7 @@ def test_pca_branch_projects_the_teacher_to_the_student_shape(tmp_path):
 
 
 def test_pca_branch_trains_the_student_and_keeps_pca_frozen(tmp_path):
-    module = build_module(pca={"path": str(tmp_path / "pca.pt"), "loss": "smooth_l1"})
+    module = build_module(pca={"loss": "smooth_l1"}, pca_save_path=str(tmp_path / "pca.pt"))
     fit_module_pca(module)
     before = {name: value.clone() for name, value in module.pca.state_dict().items()}
     student_before = module.student.proj.weight.detach().clone()
@@ -433,7 +435,7 @@ def test_pca_branch_trains_the_student_and_keeps_pca_frozen(tmp_path):
 
 
 def test_pca_branch_logs_every_feature_component(tmp_path):
-    module = build_module(pca={"path": str(tmp_path / "pca.pt"), "loss": "smooth_l1+cosine"})
+    module = build_module(pca={"loss": "smooth_l1+cosine"}, pca_save_path=str(tmp_path / "pca.pt"))
     trainer = pl.Trainer(
         max_epochs=1,
         accelerator="cpu",

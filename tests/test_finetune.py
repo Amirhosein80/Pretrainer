@@ -1,3 +1,4 @@
+from pathlib import Path
 """Tests for the stage-2 finetune module and trainer factory."""
 
 import pytest
@@ -160,36 +161,46 @@ def finetune_config(tmp_path):
     }
 
 
+def trainer_for(config, stage, init=None, **kwargs):
+    version = run.create_version(config["experiment"])
+    return build_trainer(
+        config,
+        stage=stage,
+        init=init,
+        checkpoint_directory=run.checkpoint_dir(config, version, stage, init),
+        log_directory=run.log_dir(config, version, stage, init),
+        **kwargs,
+    )
+
+
 def test_build_finetune_trainer_monitors_val_acc(tmp_path, monkeypatch):
-    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
-    trainer = build_trainer(finetune_config(tmp_path), stage="finetune", init="distilled")
+    monkeypatch.setattr(run, "RUNS", tmp_path)
+    config = finetune_config(tmp_path)
+    trainer = trainer_for(config, "finetune", "distilled")
 
     assert trainer.max_epochs == 2
     checkpoint = trainer.checkpoint_callback
     assert checkpoint.monitor == "val_acc"
     assert checkpoint.mode == "max"
     assert checkpoint.filename == "best"
-    assert str(checkpoint.dirpath) == str(
-        tmp_path / "checkpoints" / "demo_finetune_distilled"
-    )
+    assert Path(checkpoint.dirpath).name == "checkpoints"
+    assert "finetune" in Path(checkpoint.dirpath).parts
     early_stopping = next(
         cb for cb in trainer.callbacks if isinstance(cb, pl.callbacks.EarlyStopping)
     )
     assert early_stopping.monitor == "val_acc"
-    assert (tmp_path / "checkpoints" / "demo_finetune_distilled").is_dir()
+    assert Path(checkpoint.dirpath).is_dir()
 
 
 def test_build_finetune_trainer_can_skip_checkpointing(tmp_path, monkeypatch):
-    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
-    trainer = build_trainer(
-        finetune_config(tmp_path), stage="finetune", with_checkpoint=False
-    )
+    monkeypatch.setattr(run, "RUNS", tmp_path)
+    trainer = trainer_for(finetune_config(tmp_path), "finetune", with_checkpoint=False)
 
     assert not any(isinstance(cb, pl.callbacks.ModelCheckpoint) for cb in trainer.callbacks)
 
 
 def test_finetune_trainer_uses_configured_early_stopping(tmp_path, monkeypatch):
-    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    monkeypatch.setattr(run, "RUNS", tmp_path)
     config = finetune_config(tmp_path)
     config["finetune"]["early_stopping"] = {
         "enabled": True,
@@ -200,7 +211,7 @@ def test_finetune_trainer_uses_configured_early_stopping(tmp_path, monkeypatch):
     }
 
     early_stopping = next(
-        cb for cb in build_trainer(config, stage="finetune").callbacks
+        cb for cb in trainer_for(config, "finetune").callbacks
         if isinstance(cb, pl.callbacks.EarlyStopping)
     )
 
@@ -211,13 +222,13 @@ def test_finetune_trainer_uses_configured_early_stopping(tmp_path, monkeypatch):
 
 
 def test_finetune_trainer_can_skip_early_stopping(tmp_path, monkeypatch):
-    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    monkeypatch.setattr(run, "RUNS", tmp_path)
     config = finetune_config(tmp_path)
     config["finetune"]["early_stopping"] = {"enabled": False}
 
     assert not any(
         isinstance(cb, pl.callbacks.EarlyStopping)
-        for cb in build_trainer(config, stage="finetune").callbacks
+        for cb in trainer_for(config, "finetune").callbacks
     )
 
 

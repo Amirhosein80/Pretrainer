@@ -1,4 +1,4 @@
-"""Stage-2 supervised finetuning from the stage-1 best checkpoint.
+"""Stage-2 supervised finetuning from a stage-1 best checkpoint.
 
 Validation uses an independent held-out subset of the official training split.
 Checkpoint selection uses validation top-1; the official test split is scored
@@ -6,13 +6,14 @@ exactly once from the saved best checkpoint.
 
 Example
 -------
-uv run python pipeline/finetune.py --config configs/kd_cub.yaml --init distilled
+uv run python pipeline/finetune.py --config configs/kd_cub.yaml --init distilled --version v002
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import json
 
 import torch
 
@@ -23,14 +24,20 @@ from pretrainer.models import Student, SupervisedModule
 from pretrainer.utils.config import load_config
 from pretrainer.utils.run import (
     best_checkpoint_path,
+    checkpoint_dir,
     get_logger,
+    log_dir,
+    resolve_version,
+    run_label,
     set_seed,
+    stage_dir,
 )
 
 logger = get_logger(__name__)
 
 
-def run_finetune(config: dict, init: str = "distilled", seed: int | None = None) -> dict:
+def run_finetune(config: dict, init: str = "distilled", seed: int | None = None,
+                 version: str | None = None) -> dict:
     """Run one Stage-2 arm and score its best checkpoint on the official test split."""
     cfg = copy.deepcopy(config)
     seed = cfg["trainer"].get("seed", 42) if seed is None else int(seed)
@@ -54,7 +61,7 @@ def run_finetune(config: dict, init: str = "distilled", seed: int | None = None)
 
     student = Student()
     if init == "distilled":
-        stage1_ckpt = best_checkpoint_path(cfg)
+        stage1_ckpt = best_checkpoint_path(cfg, version)
         student.load_state_dict(Student.load_stage1_state(stage1_ckpt))
         logger.info("Loaded stage-1 student weights from %s", stage1_ckpt)
     elif init != "random":
@@ -66,7 +73,13 @@ def run_finetune(config: dict, init: str = "distilled", seed: int | None = None)
         cfg=ft_config,
     )
     module = compile_module(module, cfg.get("compile", {}))
-    trainer = build_trainer(cfg, stage="finetune", init=init)
+    trainer = build_trainer(
+        cfg,
+        stage="finetune",
+        init=init,
+        checkpoint_directory=checkpoint_dir(cfg, version, "finetune", init),
+        log_directory=log_dir(cfg, version, "finetune", init),
+    )
     trainer.fit(module, datamodule=train_dm)
 
     best_path = trainer.checkpoint_callback.best_model_path
@@ -90,6 +103,14 @@ def run_finetune(config: dict, init: str = "distilled", seed: int | None = None)
         "test_loss": metrics["test_loss"],
         "test_images": metrics["num_images"],
     }
+    output_dir = stage_dir(cfg, version, "finetune", init)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "results.json").write_text(
+        json.dumps(results, indent=2) + "\n", encoding="utf-8"
+    )
+    (output_dir / "test_metrics.json").write_text(
+        json.dumps(metrics, indent=2) + "\n", encoding="utf-8"
+    )
     for name, value in results.items():
         print(f"{name:>20}: {value}")
     return results
@@ -104,10 +125,13 @@ def main(argv=None):
         help="Backbone initialization (default: distilled).",
     )
     parser.add_argument("--seed", type=int, default=None, help="Override the run seed.")
+    parser.add_argument("--version", default=None, help="Run version to fine-tune.")
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
-    run_finetune(config, init=args.init, seed=args.seed)
+    version = resolve_version(config["experiment"], args.version, interactive=True)
+    logger.info("Run: %s", run_label(config, version))
+    run_finetune(config, init=args.init, seed=args.seed, version=version)
 
 
 if __name__ == "__main__":

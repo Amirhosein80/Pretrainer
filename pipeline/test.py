@@ -1,11 +1,8 @@
-"""Test a saved Stage-2 checkpoint on the official test split.
-
-The checkpoint is selected automatically from the experiment name, stage, and
-initialization arm.
+"""Test a versioned Stage-2 checkpoint on the official test split.
 
 Example
 -------
-uv run python pipeline/test.py --config configs/kd_cub.yaml --stage finetune --init distilled
+uv run python pipeline/test.py --config configs/kd_cub.yaml --stage finetune --init distilled --version v002
 """
 
 from __future__ import annotations
@@ -19,16 +16,22 @@ from pretrainer.data.datasets import build_pretrain_datamodule
 from pretrainer.engine.evaluate import evaluate_supervised
 from pretrainer.models import Student, SupervisedModule
 from pretrainer.utils.config import load_config
-from pretrainer.utils.run import best_checkpoint_path, get_logger, log_dir
+from pretrainer.utils.run import (
+    best_checkpoint_path,
+    get_logger,
+    log_dir,
+    resolve_version,
+    run_label,
+)
 
 logger = get_logger(__name__)
 
 _STAGES = ("finetune", "probe")
 
 
-def run_test(config: dict, stage: str = "finetune", init: str = "distilled",
-             device: str = "auto") -> dict:
-    """Evaluate the experiment's best finetune/probe checkpoint on the test split."""
+def run_test(config: dict, version: str, stage: str = "finetune",
+             init: str = "distilled", device: str = "auto") -> dict:
+    """Evaluate a version's best finetune/probe checkpoint on the test split."""
     eval_data = dict(config["data"])
     eval_data["per_class"] = None
     eval_data["stage"] = "eval"
@@ -36,7 +39,7 @@ def run_test(config: dict, stage: str = "finetune", init: str = "distilled",
     datamodule.setup()
     loader = datamodule.test_dataloader()
 
-    checkpoint = best_checkpoint_path(config, stage=stage, init=init)
+    checkpoint = best_checkpoint_path(config, version, stage=stage, init=init)
     logger.info("Testing %s checkpoint %s", stage, checkpoint)
     module = SupervisedModule.load_from_checkpoint(
         str(checkpoint), student=Student(), map_location="cpu"
@@ -47,7 +50,7 @@ def run_test(config: dict, stage: str = "finetune", init: str = "distilled",
     )
     metrics = evaluate_supervised(module.to(target), loader)
 
-    output_path = log_dir(config, stage=stage, init=init) / "test_metrics.json"
+    output_path = log_dir(config, version, stage=stage, init=init) / "test_metrics.json"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
@@ -63,6 +66,7 @@ def main(argv=None):
         description="Test a saved finetune/probe checkpoint on the official test split."
     )
     parser.add_argument("--config", required=True, help="Path to a YAML configuration file.")
+    parser.add_argument("--version", default=None, help="Run version to test.")
     parser.add_argument(
         "--stage", choices=_STAGES, default="finetune",
         help="Stage-2 checkpoint type (default: finetune).",
@@ -77,8 +81,12 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
 
+    config = load_config(args.config)
+    version = resolve_version(config["experiment"], args.version, interactive=True)
+    logger.info("Run: %s", run_label(config, version))
     run_test(
-        load_config(args.config),
+        config,
+        version=version,
         stage=args.stage,
         init=args.init,
         device=args.device,

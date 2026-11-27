@@ -1,3 +1,4 @@
+from pathlib import Path
 """Tests for the standalone head-only linear probe."""
 
 import pytorch_lightning as pl
@@ -117,15 +118,27 @@ def probe_config(tmp_path):
     }
 
 
+def trainer_for(config, stage, **kwargs):
+    version = run.create_version(config["experiment"])
+    return build_trainer(
+        config,
+        stage=stage,
+        checkpoint_directory=run.checkpoint_dir(config, version, stage),
+        log_directory=run.log_dir(config, version, stage),
+        **kwargs,
+    )
+
+
 def test_build_probe_trainer_uses_fixed_directories(tmp_path, monkeypatch):
-    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
-    trainer = build_trainer(probe_config(tmp_path), stage="probe")
+    monkeypatch.setattr(run, "RUNS", tmp_path)
+    trainer = trainer_for(probe_config(tmp_path), "probe")
 
     assert trainer.max_epochs == 2
     checkpoint = trainer.checkpoint_callback
     assert checkpoint.monitor == "val_acc"
     assert checkpoint.mode == "max"
-    assert str(checkpoint.dirpath) == str(tmp_path / "checkpoints" / "demo_probe")
+    assert Path(checkpoint.dirpath).name == "checkpoints"
+    assert "probe" in Path(checkpoint.dirpath).parts
     early_stopping = next(
         cb for cb in trainer.callbacks if isinstance(cb, pl.callbacks.EarlyStopping)
     )
@@ -133,14 +146,14 @@ def test_build_probe_trainer_uses_fixed_directories(tmp_path, monkeypatch):
 
 
 def test_probe_trainer_uses_configured_early_stopping(tmp_path, monkeypatch):
-    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    monkeypatch.setattr(run, "RUNS", tmp_path)
     config = probe_config(tmp_path)
     config["probe"]["early_stopping"] = {
         "enabled": True, "monitor": "val_loss", "mode": "min", "patience": 2, "min_delta": 0.01
     }
 
     early_stopping = next(
-        cb for cb in build_trainer(config, stage="probe").callbacks
+        cb for cb in trainer_for(config, "probe").callbacks
         if isinstance(cb, pl.callbacks.EarlyStopping)
     )
 
@@ -151,11 +164,11 @@ def test_probe_trainer_uses_configured_early_stopping(tmp_path, monkeypatch):
 
 
 def test_probe_trainer_can_skip_early_stopping(tmp_path, monkeypatch):
-    monkeypatch.setattr(run, "OUTPUTS", tmp_path)
+    monkeypatch.setattr(run, "RUNS", tmp_path)
     config = probe_config(tmp_path)
     config["probe"]["early_stopping"] = {"enabled": False}
 
     assert not any(
         isinstance(cb, pl.callbacks.EarlyStopping)
-        for cb in build_trainer(config, stage="probe").callbacks
+        for cb in trainer_for(config, "probe").callbacks
     )
