@@ -20,6 +20,7 @@ from pretrainer.utils.run import (
     best_checkpoint_path,
     get_logger,
     log_dir,
+    record_protocol,
     resolve_version,
     run_label,
 )
@@ -33,7 +34,6 @@ def run_test(config: dict, version: str, stage: str = "finetune",
              init: str = "distilled", device: str = "auto") -> dict:
     """Evaluate a version's best finetune/probe checkpoint on the test split."""
     eval_data = dict(config["data"])
-    eval_data["per_class"] = None
     eval_data["stage"] = "eval"
     datamodule = build_pretrain_datamodule(eval_data)
     datamodule.setup()
@@ -50,9 +50,18 @@ def run_test(config: dict, version: str, stage: str = "finetune",
     )
     metrics = evaluate_supervised(module.to(target), loader)
 
+    shots = config["data"].get("finetune_per_class")
+    protocol = {
+        "dataset": config["data"]["dataset"],
+        "val_is_test": bool(datamodule.val_is_test),
+        "shots": int(shots) if shots is not None else None,
+    }
+    metrics = {**protocol, **metrics}
+
     output_path = log_dir(config, version, stage=stage, init=init) / "test_metrics.json"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    record_protocol(config, version, **protocol)
 
     for name, value in metrics.items():
         print(f"{name:>16}: {value:.4f}" if isinstance(value, float) else f"{name:>16}: {value}")

@@ -10,7 +10,7 @@ import yaml
 import pytorch_lightning as pl
 import torch
 from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
-from pytorch_lightning.loggers import Logger
+from pytorch_lightning.loggers.csv_logs import CSVLogger, ExperimentWriter
 
 from pretrainer.data.datasets import build_pretrain_datamodule
 from pretrainer.models import KDPretrainModule
@@ -26,59 +26,98 @@ logger = get_logger(__name__)
 _MIN_MAX_AUTOTUNE_GPUS = 68
 _MAX_AUTOTUNE_MODES = {"max-autotune", "max-autotune-no-cudagraphs"}
 
-_PREFERRED_COLUMNS = [
-    "epoch",
-    "learning_rate",
-    "train_loss",
-    "val_loss",
-    "train_acc",
-    "train_mixed_acc",
-    "val_acc",
-    "train_gram_loss",
-    "val_gram_loss",
-    "train_rkd_d_loss",
-    "val_rkd_d_loss",
-    "train_rkd_a_loss",
-    "val_rkd_a_loss",
-    "train_feature_loss",
-    "val_feature_loss",
-    "train_feat_smooth_l1_loss",
-    "val_feat_smooth_l1_loss",
-    "train_feat_cosine_loss",
-    "val_feat_cosine_loss",
-]
+
+class EpochExperimentWriter(ExperimentWriter):
+    """CSV writer that appends to an existing file and stores epoch rows only."""
+
+    def _check_log_dir_exists(self) -> None:
+        # Never delete previous metrics: resumed runs append to them.
+        self._fs.makedirs(self.log_dir, exist_ok=True)
+
+    def log_metrics(self, metrics_dict, step=None):
+        """Record one epoch row without the ``step`` column."""
+        self.metrics.append(
+            {
+                key: (value.item() if torch.is_tensor(value) else value)
+                for key, value in metrics_dict.items()
+            }
+        )
 
 
-class EpochCSVLogger(Logger):
-    """Logger that writes exactly one CSV row per completed epoch."""
+class EpochCSVLogger(CSVLogger):
+    """Lightning CSVLogger recording exactly one merged row per epoch.
+
+    Built on Lightning's ``CSVLogger``: rows are saved to disk as soon as an
+    epoch completes, and ``finalize`` (also called on interruption and
+    failure) flushes everything buffered, so interrupted runs keep the epochs
+    they completed. Per-step metric entries are merged into the epoch row and
+    ``<name>_epoch`` aggregates are stored under their bare names, so the CSV
+    contains epoch results only. Resumed versions append to the existing
+    ``metrics.csv``; epochs already on disk are never rewritten.
+    """
 
     def __init__(self, log_directory, hparams_file=None):
-        super().__init__()
-        self._name = "epoch_csv"
-        self._save_dir = Path(log_directory)
+        path = Path(log_directory)
+        super().__init__(
+            save_dir=str(path.parent),
+            name=path.name,
+            version="",
+            flush_logs_every_n_steps=1,
+        )
         self._hparams_file = Path(hparams_file) if hparams_file is not None else None
         self._epoch = None
-        self._rows = {}
+        self._pending: dict[int, dict[str, float]] = {}
+        self._written_epochs: set[int] = set()
 
     @property
-    def name(self):
-        return self._name
+    def experiment(self) -> EpochExperimentWriter | None:
+        if self._experiment is not None:
+            return self._experiment
+        self._fs.makedirs(self.root_dir, exist_ok=True)
+        self._experiment = EpochExperimentWriter(log_dir=self.log_dir)
+        return self._experiment
 
-    @property
-    def version(self):
-        return ""
+    def start_epoch(self, epoch):
+        """Track the current training epoch and flush fully-logged earlier ones."""
+        self._epoch = int(epoch)
+        self.flush(complete_up_to=self._epoch)
 
-    @property
-    def experiment(self):
-        return self
+    def log_metrics(self, metrics, step=None):
+        """Buffer epoch-level metrics; per-step entries are merged or dropped."""
+        if self._epoch is None:
+            return  # outside a training epoch (validate/test/sanity check)
+        row = self._pending.setdefault(self._epoch, {})
+        for key, value in metrics.items():
+            if key in {"epoch", "step"} or key.endswith("_step"):
+                continue
+            # Lightning exposes epoch aggregates as ``<name>_epoch`` when a
+            # metric is logged for both step and epoch. Store the bare name so
+            # the CSV always has stable train_*/val_* columns; the aggregate
+            # arrives last and wins.
+            if key.endswith("_epoch"):
+                key = key.removesuffix("_epoch")
+            row[key] = float(value.detach().cpu()) if torch.is_tensor(value) else float(value)
 
-    @property
-    def log_dir(self):
-        return str(self._save_dir)
+    def flush(self, complete_up_to=None):
+        """Write buffered epoch rows; ``complete_up_to`` excludes newer epochs."""
+        writer = self.experiment
+        if writer is None:
+            return
+        self._load_written_epochs(writer)
+        for epoch in sorted(self._pending):
+            if complete_up_to is not None and epoch >= complete_up_to:
+                continue
+            if epoch in self._written_epochs:
+                self._pending.pop(epoch, None)
+                continue
+            row = {"epoch": epoch, **self._pending.pop(epoch)}
+            self._written_epochs.add(epoch)
+            writer.log_metrics(row)
+            writer.save()
 
-    @property
-    def save_dir(self):
-        return str(self._save_dir)
+    def finalize(self, status):
+        """Flush everything still buffered, on success or failure alike."""
+        self.flush()
 
     def log_hyperparams(self, params, *args, **kwargs):
         if self._hparams_file is None:
@@ -92,74 +131,20 @@ class EpochCSVLogger(Logger):
             yaml.safe_dump(params, sort_keys=False), encoding="utf-8"
         )
 
-    def start_epoch(self, epoch):
-        self._epoch = int(epoch)
-        self._rows.setdefault(self._epoch, {"epoch": self._epoch})
-
-    def log_metrics(self, metrics, step=None):
-        if self._epoch is None:
+    def _load_written_epochs(self, writer):
+        if self._written_epochs:
             return
-        row = self._rows.setdefault(self._epoch, {"epoch": self._epoch})
-        for key, value in metrics.items():
-            if key in {"epoch", "step"} or key.endswith("_step"):
-                continue
-            # Lightning exposes epoch aggregates as ``<name>_epoch`` when a
-            # metric is logged for both step and epoch. Store the bare name so
-            # the CSV always has stable train_*/val_* columns.
-            if key.endswith("_epoch"):
-                key = key.removesuffix("_epoch")
-            row[key] = float(value.detach().cpu()) if torch.is_tensor(value) else float(value)
-
-    def write_all(self):
-        """Write buffered epoch rows after all epoch-end metrics are available."""
-        for epoch in sorted(self._rows):
-            self.write_epoch(epoch)
-
-    def write_epoch(self, epoch):
-        row = self._rows.get(epoch)
-        if row is None:
+        path = Path(writer.metrics_file_path)
+        if not path.exists():
             return
-        path = Path(self.log_dir) / "metrics.csv"
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        write_header = not path.exists() or path.stat().st_size == 0
-        if write_header:
-            columns = [key for key in _PREFERRED_COLUMNS if key in row]
-            columns += sorted(key for key in row if key not in columns)
-        else:
-            with path.open(encoding="utf-8", newline="") as handle:
-                reader = csv.DictReader(handle)
-                columns = list(reader.fieldnames or [])
-                existing_rows = list(reader)
-            if any(existing.get("epoch") == str(epoch) for existing in existing_rows):
-                self._rows.pop(epoch, None)
-                return
-
-            missing = sorted(key for key in row if key not in columns)
-            if missing:
-                # Expand the header without losing old rows. Appending a wider
-                # row under an old header would corrupt the CSV.
-                columns += missing
-                temporary = path.with_name(f"{path.name}.tmp")
-                with temporary.open("w", encoding="utf-8", newline="") as handle:
-                    writer = csv.DictWriter(handle, fieldnames=columns)
-                    writer.writeheader()
-                    for existing in existing_rows:
-                        writer.writerow(
-                            {key: existing.get(key, "") for key in columns}
-                        )
-                temporary.replace(path)
-
-        with path.open("a", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=columns)
-            if write_header:
-                writer.writeheader()
-            writer.writerow({key: row.get(key, "") for key in columns})
-        self._rows.pop(epoch, None)
+        with path.open(encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                if row.get("epoch"):
+                    self._written_epochs.add(int(float(row["epoch"])))
 
 
 class EpochLogger(pl.Callback):
-    """Start and finish CSV rows at epoch boundaries, without using global_step."""
+    """Track the current training epoch for the CSV logger and flush rows."""
 
     def __init__(self, csv_logger):
         super().__init__()
@@ -169,7 +154,7 @@ class EpochLogger(pl.Callback):
         self.csv_logger.start_epoch(trainer.current_epoch)
 
     def on_fit_end(self, trainer, pl_module):
-        self.csv_logger.write_all()
+        self.csv_logger.flush()
 
 
 def build_trainer(config, stage=None, init=None, *, checkpoint_directory,
@@ -277,7 +262,12 @@ def compile_module(module, compile_config=None):
 
 def train(config, version, ckpt_path=None, resume=False,
           checkpoint_directory=None, log_directory=None, hparams_file=None):
-    """Pretrain the KD module inside an existing version folder."""
+    """Pretrain the KD module on the full official train split.
+
+    Checkpoint selection and early stopping monitor ``val_loss`` on the
+    validation split (the official val split, or the full official test split
+    when the dataset has no validation split, ``val_is_test``).
+    """
     set_seed(
         config["trainer"]["seed"],
         deterministic=config["trainer"].get("deterministic", False),

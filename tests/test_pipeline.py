@@ -99,6 +99,8 @@ def test_evaluate_cli_uses_versioned_best_and_writes_knn_json(monkeypatch, tmp_p
     created = {}
 
     class FakeDataModule:
+        val_is_test = True
+
         def setup(self, stage=None):
             created["setup"] = True
 
@@ -125,6 +127,7 @@ def test_evaluate_cli_uses_versioned_best_and_writes_knn_json(monkeypatch, tmp_p
         lambda cfg, version: tmp_path / version / "best.ckpt",
     )
     monkeypatch.setattr(evaluate_pipeline, "knn_dir", lambda cfg, version: tmp_path / "knn")
+    monkeypatch.setattr(evaluate_pipeline, "record_protocol", lambda *args, **kwargs: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     evaluate_pipeline.main([
@@ -134,6 +137,7 @@ def test_evaluate_cli_uses_versioned_best_and_writes_knn_json(monkeypatch, tmp_p
     assert created["checkpoint"] == tmp_path / "v002" / "best.ckpt"
     assert created["split"] == "test"
     assert json.loads((tmp_path / "knn" / "eval_test.json").read_text()) == {
+        "dataset": "cub", "val_is_test": True, "shots": None,
         "num_images": 4, "knn_full_student": 0.5,
     }
 
@@ -149,8 +153,8 @@ def test_finetune_cli_passes_the_chosen_version(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(
         finetune_pipeline, "run_finetune",
-        lambda cfg, init, seed, version: calls.update(
-            init=init, seed=seed, version=version
+        lambda cfg, init, seed, version, shots=None: calls.update(
+            init=init, seed=seed, version=version, shots=shots
         ),
     )
 
@@ -158,7 +162,28 @@ def test_finetune_cli_passes_the_chosen_version(monkeypatch, tmp_path):
         "--config", str(config_path), "--init", "random", "--version", "v004"
     ])
 
-    assert calls == {"init": "random", "seed": None, "version": "v004"}
+    assert calls == {"init": "random", "seed": None, "version": "v004", "shots": None}
+
+
+def test_finetune_cli_forwards_the_shots_override(monkeypatch, tmp_path):
+    config_path = tmp_path / "config.yaml"
+    write_config(config_path, tmp_path)
+    calls = {}
+
+    monkeypatch.setattr(
+        finetune_pipeline, "resolve_version",
+        lambda experiment, version, interactive: version or "v001",
+    )
+    monkeypatch.setattr(
+        finetune_pipeline, "run_finetune",
+        lambda cfg, init, seed, version, shots=None: calls.update(shots=shots),
+    )
+
+    finetune_pipeline.main([
+        "--config", str(config_path), "--shots", "7", "--version", "v004"
+    ])
+
+    assert calls["shots"] == 7
 
 
 def test_probe_cli_passes_the_chosen_version(monkeypatch, tmp_path):
@@ -172,12 +197,31 @@ def test_probe_cli_passes_the_chosen_version(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(
         probe_pipeline, "run_probe",
-        lambda cfg, version: calls.update(version=version),
+        lambda cfg, version, shots=None: calls.update(version=version, shots=shots),
     )
 
     probe_pipeline.main(["--config", str(config_path), "--version", "v005"])
 
-    assert calls == {"version": "v005"}
+    assert calls == {"version": "v005", "shots": None}
+
+
+def test_probe_cli_forwards_the_shots_override(monkeypatch, tmp_path):
+    config_path = tmp_path / "config.yaml"
+    write_config(config_path, tmp_path)
+    calls = {}
+
+    monkeypatch.setattr(
+        probe_pipeline, "resolve_version",
+        lambda experiment, version, interactive: version or "v001",
+    )
+    monkeypatch.setattr(
+        probe_pipeline, "run_probe",
+        lambda cfg, version, shots=None: calls.update(shots=shots),
+    )
+
+    probe_pipeline.main(["--config", str(config_path), "--shots", "1", "--version", "v005"])
+
+    assert calls["shots"] == 1
 
 
 def test_test_cli_loads_versioned_best_checkpoint(monkeypatch, tmp_path):
@@ -186,6 +230,8 @@ def test_test_cli_loads_versioned_best_checkpoint(monkeypatch, tmp_path):
     created = {}
 
     class FakeDataModule:
+        val_is_test = False
+
         def setup(self, stage=None):
             pass
 
@@ -216,6 +262,7 @@ def test_test_cli_loads_versioned_best_checkpoint(monkeypatch, tmp_path):
         test_pipeline, "log_dir",
         lambda cfg, version, stage=None, init=None: tmp_path / "logs",
     )
+    monkeypatch.setattr(test_pipeline, "record_protocol", lambda *args, **kwargs: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     test_pipeline.main([
@@ -226,6 +273,7 @@ def test_test_cli_loads_versioned_best_checkpoint(monkeypatch, tmp_path):
     assert created["loaded"] == str(tmp_path / "v006" / "finetune" / "random" / "best.ckpt")
     output = tmp_path / "logs" / "test_metrics.json"
     assert json.loads(output.read_text()) == {
+        "dataset": "cub", "val_is_test": False, "shots": None,
         "num_images": 4, "test_loss": 0.5, "test_acc": 0.75,
     }
 

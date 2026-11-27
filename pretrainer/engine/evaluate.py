@@ -104,7 +104,11 @@ def evaluate_module(
     k=20,
     probe_steps=200,
 ):
-    """Evaluate a distilled module with the transfer protocol."""
+    """Evaluate a distilled module with the transfer protocol.
+
+    The feature bank is the full official train split (eval transform);
+    queries come from the requested validation or test split.
+    """
     loader = {"test": datamodule.test_dataloader, "val": datamodule.val_dataloader}[split]()
     was_training = module.training
     module.eval()

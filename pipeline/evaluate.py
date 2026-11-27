@@ -1,6 +1,7 @@
 """Evaluate a versioned stage-1 best checkpoint with the transfer protocol.
 
 Metrics are written to ``runs/<experiment>/<version>/artifacts/knn/``.
+Stage 1 uses no few-shot subset, so ``shots`` is ``null`` in the JSON.
 
 Example
 -------
@@ -22,6 +23,7 @@ from pretrainer.utils.run import (
     best_checkpoint_path,
     get_logger,
     knn_dir,
+    record_protocol,
     resolve_version,
     run_label,
 )
@@ -49,7 +51,6 @@ def main(argv=None):
     logger.info("Evaluating %s on the %s split", checkpoint_path, args.split)
 
     eval_data = dict(config["data"])
-    eval_data["per_class"] = None
     eval_data["stage"] = "eval"
     datamodule = build_pretrain_datamodule(eval_data)
     datamodule.setup()
@@ -67,12 +68,19 @@ def main(argv=None):
         k=args.k,
         probe_steps=args.probe_steps,
     )
+    protocol = {
+        "dataset": config["data"]["dataset"],
+        "val_is_test": bool(datamodule.val_is_test),
+        "shots": None,  # stage-1 transfer evaluation uses no few-shot subset
+    }
+    metrics = {**protocol, **metrics}
     for name, value in metrics.items():
         print(f"{name:>24}: {value:.4f}" if isinstance(value, float) else f"{name:>24}: {value}")
 
     output_path = knn_dir(config, version) / f"eval_{args.split}.json"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    record_protocol(config, version, **protocol)
     logger.info("Evaluation metrics written to %s", output_path)
 
 

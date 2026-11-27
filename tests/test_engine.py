@@ -4,6 +4,7 @@ import csv
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import pytorch_lightning as pl
 import torch
 import torch.nn as nn
@@ -361,3 +362,63 @@ def test_fit_writes_one_csv_row_per_epoch_with_step_logging_enabled(tmp_path, mo
     assert {"train_loss", "val_loss"} <= set(header)
     assert not any(column.endswith("_step") for column in header)
     assert all(row["train_loss"] and row["val_loss"] for row in rows)
+
+
+def test_interrupted_fit_keeps_completed_epoch_rows(tmp_path, monkeypatch):
+    """A run interrupted mid-epoch still leaves the completed epochs on disk."""
+    monkeypatch.setattr(run, "RUNS", tmp_path)
+    config = make_config(tmp_path)
+    config["trainer"].update({"max_epochs": 5, "log_every_n_steps": 1})
+    version = run.create_version("demo")
+
+    class TinyDataset(torch.utils.data.Dataset):
+        def __len__(self):
+            return 6
+
+        def __getitem__(self, index):
+            return torch.zeros(1), torch.zeros(1)
+
+    class TinyDataModule(pl.LightningDataModule):
+        def train_dataloader(self):
+            return torch.utils.data.DataLoader(TinyDataset(), batch_size=2)
+
+        def val_dataloader(self):
+            return torch.utils.data.DataLoader(TinyDataset(), batch_size=2)
+
+    class InterruptingModule(pl.LightningModule):
+        def __init__(self):
+            super().__init__()
+            self.param = nn.Parameter(torch.zeros(1))
+            self.epochs_seen = 0
+
+        def training_step(self, batch, batch_idx):
+            self.log("train_loss", float(batch_idx), on_step=False, on_epoch=True)
+            if self.epochs_seen >= 1:
+                raise KeyboardInterrupt
+            return self.param * 0
+
+        def on_train_epoch_end(self):
+            self.epochs_seen += 1
+
+        def validation_step(self, batch, batch_idx):
+            self.log("val_loss", 1.0, on_step=False, on_epoch=True)
+
+        def configure_optimizers(self):
+            return torch.optim.SGD(self.parameters(), lr=0.1)
+
+    kwargs = dict(
+        checkpoint_directory=run.checkpoint_dir(config, version),
+        log_directory=run.log_dir(config, version),
+    )
+    trainer = build_trainer(config, with_checkpoint=False, **kwargs)
+    # Lightning funnels the interruption through sys.exit after flushing the
+    # loggers (finalize("failed")), so completed epochs must be on disk.
+    with pytest.raises(SystemExit):
+        trainer.fit(InterruptingModule(), datamodule=TinyDataModule())
+
+    metrics_path = run.metrics_path(config, version)
+    assert metrics_path.exists()
+    with metrics_path.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [row["epoch"] for row in rows] == ["0"]
+    assert rows[0]["train_loss"] and rows[0]["val_loss"]

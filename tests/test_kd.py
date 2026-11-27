@@ -283,6 +283,38 @@ def test_load_checkpoint_ignores_frozen_teacher_weights(tmp_path):
     torch.testing.assert_close(other.student.proj.weight, module.student.proj.weight)
 
 
+def test_load_state_dict_ignores_frozen_pca_keys():
+    """Real checkpoints carry fitted pca.* buffers; a fresh module must load them."""
+    module = build_module()
+    state = dict(module.state_dict())  # includes teacher.* by design
+    state.update(
+        {
+            "pca.mean": torch.randn(6),
+            "pca.components": torch.randn(6, 6),
+            "pca.singular_values": torch.randn(6),
+            "pca.eigenvalues": torch.randn(6),
+            "pca.whitening_scale": torch.randn(6),
+        }
+    )
+    other = build_module()
+    assert other.pca is None  # fresh evaluation/resume modules have no fitted PCA
+
+    result = other.load_state_dict(state, strict=True)
+
+    assert result.missing_keys == []
+    assert result.unexpected_keys == []
+    torch.testing.assert_close(other.student.proj.weight, module.student.proj.weight)
+
+
+def test_strict_loading_still_rejects_unexpected_keys_beyond_frozen_ones():
+    state = {k: v for k, v in build_module().state_dict().items() if not k.startswith("teacher.")}
+    state["pca.mean"] = torch.zeros(6)
+    state["loss_fn.bogus"] = torch.zeros(1)
+
+    with pytest.raises(RuntimeError, match="Unexpected student keys"):
+        build_module().load_state_dict(state, strict=True)
+
+
 def test_strict_loading_accepts_student_only_and_ignores_teacher_keys():
     module = build_module()
     state = dict(module.state_dict())  # includes teacher.* by design

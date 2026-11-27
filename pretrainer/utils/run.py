@@ -202,6 +202,26 @@ def write_config_snapshot(config, version):
     return path
 
 
+def record_protocol(config, version, dataset, val_is_test, shots):
+    """Merge the data-protocol record into a version's config snapshot.
+
+    Records ``dataset``, ``val_is_test`` and the few-shot ``shots`` count next
+    to the configuration so every run documents the protocol it used. Returns
+    the snapshot path, or ``None`` when no snapshot exists.
+    """
+    path = config_path(config, version)
+    if not path.exists():
+        return None
+    snapshot = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    snapshot["protocol"] = {
+        "dataset": dataset,
+        "val_is_test": bool(val_is_test),
+        "shots": int(shots) if shots is not None else None,
+    }
+    path.write_text(yaml.safe_dump(snapshot, sort_keys=False), encoding="utf-8")
+    return path
+
+
 def _version_summary(experiment, version):
     """Return a one-line summary used by the interactive chooser."""
     path = RUNS / experiment / version

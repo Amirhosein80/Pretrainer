@@ -49,6 +49,11 @@ def test_dataset_configs_keep_the_pca_experiment():
         config = load_config(configs / f"kd_{name}.yaml")
         assert config["experiment"] == f"kd_{name}"
         assert config["model"]["teacher_model_id"] == "convnext_tiny.dinov3_lvd1689m"
+        data = config["data"]
+        assert isinstance(data["finetune_per_class"], int)
+        assert data["finetune_per_class"] > 0
+        assert isinstance(data["subset_seed"], int)
+        assert "per_class" not in data  # stage-1 pretraining is never subsampled
         pca = config["model"]["pca"]
         assert "path" not in pca
         assert pca["k"] == 512
@@ -58,3 +63,11 @@ def test_dataset_configs_keep_the_pca_experiment():
         assert 0.0 <= pca["whitening_alpha"] <= 1.0
         assert "evaluate" not in config
         assert "checkpoint" not in config
+
+
+def test_dataset_configs_use_the_documented_shots():
+    configs = Path(__file__).resolve().parents[1] / "configs"
+    expected = {"cub": 5, "cifar100": 10, "dtd": 10, "flowers102": 10}
+    for name, shots in expected.items():
+        config = load_config(configs / f"kd_{name}.yaml")
+        assert config["data"]["finetune_per_class"] == shots
