@@ -22,9 +22,8 @@ L = w_gram * (1 - cos(G_student, G_teacher))
 - **RKD-A**: Huber loss on all CLS triplet angles (cosines).
 
 All three objectives are dimension-agnostic, so no projector or feature MixUp
-is needed. Training can optionally be capped to `per_class` images per class;
-validation and the evaluation bank always use the full official train split.
-Stage 2 is supervised cross-entropy only, with no teacher KD.
+is needed. Stage 1 pretrains on the **full official train split** (no
+subsampling). Stage 2 is supervised cross-entropy only, with no teacher KD.
 
 An optional **PCA feature loss** adds a supervised-style regression on
 SVD/PCA coordinates of the teacher CLS embedding, used as extra pretraining
@@ -57,8 +56,8 @@ for the rest of the run.
    no labels, AdamW + step-sized warmup/cosine schedule. The teacher is
    stripped from checkpoints.
 5. **Stage 2** — `SupervisedModule` (`models/models.py`): supervised CE
-   with label smoothing and the shared KD augmentation, plus torchvision MixUp,
-   dropout, layer-wise LR decay / LP-FT, and early stopping. `mode="probe"`
+   with label smoothing and the shared KD augmentation, dropout,
+   layer-wise LR decay / LP-FT, and early stopping. `mode="probe"`
    freezes the backbone for a head-only linear probe.
 6. **Evaluation** — `engine/evaluate.py`: linear probe + kNN-20 from the full
    labeled train bank to the official test split, for the student and the raw
@@ -159,16 +158,26 @@ no student projection head.
 ## Configuration
 
 - `data` — `dataset` selects `cub`, `dtd`, `flowers102` or `cifar100`; root,
-  image size, loaders, SEED augmentation. `per_class` caps stage-1 pretraining
-  to N images per class and `finetune_per_class` does the same for stage 2
-  (finetune and probe); `null` keeps the full official train split.
-  The stratified subset draw is deterministic given the configuration.
-  Stage 2 reuses the same SEED train transform as stage 1. Validation and test
-  are never subset: each dataset gets one fixed, reproducible validation
-  partition from official train data, and the complete official test split is
-  used for final evaluation. The evaluation bank is taken only from the
-  training pool. CIFAR-100 32×32 images are upscaled to `image_size` (224) so
-  the teacher patch grid matches the student token grid.
+  image size, loaders, SEED augmentation. Stage 1 pretrains on the **full
+  official train split**; nothing is subsampled and nothing is removed from
+  train for validation. `finetune_per_class` (stage 2 only) caps
+  finetune/probe training to a reproducible stratified few-shot subset of the
+  full official train split — exactly N images per class (all of them, with a
+  warning, if a class has fewer), seeded by `subset_seed` (the draw uses
+  `subset_seed + 1` internally). Set it to `null` (or omit it) to finetune on
+  the **full official train split** instead.
+  `--shots N` on `pipeline/finetune.py` and `pipeline/probe.py` overrides it.
+  Stage 2 reuses the same SEED train transform as stage 1. Validation and
+  test are never subsampled and never carved out of train: DTD and
+  Flowers102 use the official `val` split for validation and the official
+  `test` split for testing; CUB-200-2011 and CIFAR-100 have no official
+  validation split, so validation is the full official test split
+  (`val_is_test: true` in the datamodule and in every result JSON). The
+  evaluation bank (kNN / linear probe / PCA fitting) is the full official
+  train split with the deterministic eval transform and never contains
+  validation or test images. The complete official test split is used for
+  final evaluation. CIFAR-100 32×32 images are upscaled to `image_size`
+  (224) so the teacher patch grid matches the student token grid.
 - `model` — `w_gram`, `w_rkd_d`, `w_rkd_a`, `gram_mode`, `max_triplets`,
   optimizer and frozen teacher settings. The `model.pca` block enables PCA
   feature distillation: `enabled`, `k`, `feature: cls`,
@@ -189,16 +198,25 @@ no student projection head.
 `runs/<experiment>/<version>/artifacts/logs/metrics.csv` contains exactly one row per epoch:
 `epoch`, `learning_rate`, and the relevant `train_*` / `val_*` losses and
 accuracies. Stage 1 includes `gram`, `rkd_d`, `rkd_a`, and PCA feature
-components; Stage 2 and the probe include `train_acc` / `val_acc` (or
-`train_mixed_acc` when MixUp is active).
+components; Stage 2 and the probe include `train_acc` / `val_acc`. Rows are
+written to disk as soon as
+an epoch completes (Lightning `CSVLogger` under the hood), so interrupted or
+crashed runs keep the epochs they finished; `--resume` appends to the
+existing file without duplicating epochs.
 
 `pipeline/evaluate.py` writes `artifacts/knn/eval_<split>.json` containing:
-`probe_full_{student,teacher_raw}`, `knn_full_{student,teacher_raw}`,
+`dataset`, `val_is_test`, `shots` (`null` — stage 1 uses no few-shot
+subset), `probe_full_{student,teacher_raw}`, `knn_full_{student,teacher_raw}`,
 `cls_cos`, `patch_gram_cos`, `num_images`.
 
 `pipeline/test.py` writes `artifacts/<stage>/<init>/logs/test_metrics.json`
-containing `num_images`, `test_loss` and `test_acc`. `pipeline/finetune.py`
-also writes `results.json` beside it.
+containing `dataset`, `val_is_test`, `shots`, `num_images`, `test_loss` and
+`test_acc`. `pipeline/finetune.py` also writes `results.json` beside it with
+the same protocol fields plus `best_val_top1` and `test_top1`. `pipeline/probe.py`
+writes `artifacts/probe/test_metrics.json` with `dataset`, `val_is_test`,
+`shots` and `probe_top1` (accuracy on the full validation split). Every stage
+also records these protocol fields in the version's `config.yaml` snapshot
+under a `protocol:` key.
 
 ## Package layout
 

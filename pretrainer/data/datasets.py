@@ -1,14 +1,43 @@
-"""Transforms, split construction, and the pretraining data modules.
+"""Transforms, split construction, and the data modules for every stage.
 
-Training views may be subsampled. Validation and test views always use the
-complete official validation/test split. Datasets without an official
-validation split get one fixed, reproducible partition of the official train
-split; that partition is removed from the training pool before subsampling.
+Data protocol (identical for pretrain, finetune, probe, evaluate and test):
+
+- Validation and test are always the complete official splits -- never
+  subsampled and never carved out of the training data.
+  * DTD and Flowers102: validation is the official ``val`` split, test is the
+    official ``test`` split (DTD keeps its ``partition`` option).
+  * CUB-200-2011 and CIFAR-100 have no official validation split, so
+    validation is the full official test split (identical indices to test).
+    This is exposed as ``val_is_test = True`` and announced once at setup with
+    a warning.
+- Stage-1 pretraining (KD) trains on the full official train split: no
+  subsampling and nothing removed for validation. Checkpoint selection and
+  early stopping monitor ``val_loss`` on the validation split above.
+- PCA fitting and the kNN / linear-probe feature bank (``bank_dataloader``)
+  use the full official train split with the deterministic eval transform;
+  validation and test images are never in the bank.
+- Stage 2 (finetune / probe) is few-shot when ``finetune_per_class`` is a
+  positive integer: the labeled training set is a reproducible stratified
+  subset of the full official train split with ``finetune_per_class`` images
+  per class, seeded by ``subset_seed`` (the draw uses ``subset_seed + 1``
+  internally so it never collides with the other seeded operations). With
+  ``finetune_per_class: null`` stage 2 trains on the full official train
+  split. Stage-2 checkpoint selection uses the full
+  validation split; the test split is only scored by ``pipeline/test.py``
+  and the final reporting (or as validation when ``val_is_test``).
+
+Every data module exposes ``train_dataset`` (full official train for
+pretraining, the few-shot subset for ``stage="finetune"``),
+``full_train_dataset``, ``val_dataset``, ``test_dataset``,
+``bank_dataloader()``, ``num_classes``, ``val_is_test`` plus the index lists
+``official_train_indices``, ``val_indices``, ``test_indices`` and
+``few_shot_indices``.
 """
 
 from __future__ import annotations
 
 import random
+from collections import Counter
 from pathlib import Path
 
 import pytorch_lightning as pl
@@ -17,14 +46,9 @@ import torchvision.transforms.v2 as v2
 from torch.utils.data import DataLoader, Subset
 from torchvision.datasets import CIFAR100, DTD, Flowers102, ImageFolder
 
+from pretrainer.utils.run import get_logger
 
-# Fixed validation construction sizes for datasets without official val splits.
-VALIDATION_PER_CLASS = {
-    "cub": 5,
-    "cifar100": 50,
-    "dtd": 8,
-    "flowers102": 2,
-}
+logger = get_logger(__name__)
 
 
 def stratified_subset(labels, per_class, seed=123):
@@ -62,25 +86,36 @@ def dataset_labels(dataset):
     return [int(dataset[index][1]) for index in range(len(dataset))]
 
 
-def split_train_pool(labels, indices, dataset_name, seed):
-    """Return disjoint ``(val_indices, pool_indices)`` from official train indices."""
-    pool_labels = [labels[index] for index in indices]
-    val_local = stratified_subset(
-        pool_labels, VALIDATION_PER_CLASS[dataset_name], seed=seed
-    )
-    val_set = set(val_local)
-    rest_local = [index for index in range(len(indices)) if index not in val_set]
-    return (
-        [indices[index] for index in val_local],
-        [indices[index] for index in rest_local],
-    )
+def finetune_subset(labels, indices, per_class, seed):
+    """Return a reproducible few-shot subset of the official train indices.
 
+    Draws ``per_class`` items per class from ``indices`` (the full official
+    train split) with ``seed + 1`` so the few-shot draw never collides with
+    the other seeded operations. A class with fewer than ``per_class`` images
+    keeps all of them; every shortfall is reported in a single warning.
+    """
+    per_class = int(per_class) if per_class is not None else 0
+    if per_class <= 0:
+        raise ValueError(
+            f"finetune_per_class must be a positive integer, got {per_class!r}."
+        )
+    selected = stratified_subset(
+        [labels[index] for index in indices], per_class, seed=seed + 1
+    )
+    kept = [indices[index] for index in selected]
 
-def finetune_subset(labels, pool_indices, per_class, seed):
-    """Return a reproducible training-only subset from the pretraining pool."""
-    pool_labels = [labels[index] for index in pool_indices]
-    kept = stratified_subset(pool_labels, per_class, seed=seed + 1)
-    return [pool_indices[index] for index in kept]
+    counts = Counter(labels[index] for index in kept)
+    short = sorted(
+        class_label for class_label, count in counts.items() if count < per_class
+    )
+    if short:
+        logger.warning(
+            "Few-shot subset: %d class(es) have fewer than %d images; "
+            "using all available images for them.",
+            len(short),
+            per_class,
+        )
+    return kept
 
 
 def build_train_transform(config):
@@ -93,40 +128,42 @@ def build_train_transform(config):
     blur_kernel = max(3, round(23 * image_size / 224))
     blur_kernel += 1 - blur_kernel % 2
 
-    return v2.Compose(
-        [
-            v2.RandomResizedCrop(
-                image_size,
-                scale=tuple(config.get("crop_scale", (0.2, 1.0))),
-                interpolation=v2.InterpolationMode.BICUBIC,
-            ),
-            v2.RandomHorizontalFlip(p=float(config.get("horizontal_flip_p", 0.5))),
-            v2.RandomApply(
-                [
-                    v2.ColorJitter(
-                        brightness=jitter[0],
-                        contrast=jitter[1],
-                        saturation=jitter[2],
-                        hue=jitter[3],
-                    )
-                ],
-                p=float(config.get("color_jitter_p", 0.5)),
-            ),
-            v2.RandomGrayscale(p=float(config.get("grayscale_p", 0.2))),
-            v2.RandomApply(
-                [
-                    v2.GaussianBlur(
-                        kernel_size=blur_kernel,
-                        sigma=tuple(config.get("gaussian_blur_sigma", (0.1, 2.0))),
-                    )
-                ],
-                p=float(config.get("gaussian_blur_p", 0.5)),
-            ),
-            v2.ToImage(),
-            v2.ToDtype(torch.float32, scale=True),
-            v2.Normalize(mean, std),
-        ]
-    )
+    layers = [
+        v2.RandomResizedCrop(
+            image_size,
+            scale=tuple(config.get("crop_scale", (0.2, 1.0))),
+            interpolation=v2.InterpolationMode.BICUBIC,
+        ),
+        v2.RandomHorizontalFlip(p=float(config.get("horizontal_flip_p", 0.5))),
+        v2.RandomApply(
+            [
+                v2.ColorJitter(
+                    brightness=jitter[0],
+                    contrast=jitter[1],
+                    saturation=jitter[2],
+                    hue=jitter[3],
+                )
+            ],
+            p=float(config.get("color_jitter_p", 0.5)),
+        ),
+        v2.RandomGrayscale(p=float(config.get("grayscale_p", 0.2))),
+        v2.RandomApply(
+            [
+                v2.GaussianBlur(
+                    kernel_size=blur_kernel,
+                    sigma=tuple(config.get("gaussian_blur_sigma", (0.1, 2.0))),
+                )
+            ],
+            p=float(config.get("gaussian_blur_p", 0.5)),
+        ),
+    ]
+
+    layers += [
+        v2.ToImage(),
+        v2.ToDtype(torch.float32, scale=True),
+        v2.Normalize(mean, std),
+    ]
+    return v2.Compose(layers)
 
 
 def build_eval_transform(config):
@@ -144,7 +181,25 @@ def build_eval_transform(config):
 
 
 class BasePretrainDataModule(pl.LightningDataModule):
-    """Shared loaders; training uses subsets, val/test never do."""
+    """Shared loaders; stage 2 trains few-shot (or full train without a cap),
+    val/test/bank never subset."""
+
+    def _resolve_few_shot(self, labels, official_train_indices, seed):
+        """Return the few-shot subset indices for the finetune stage.
+
+        Without a ``finetune_per_class`` cap the full official train split
+        is used; non-finetune stages return an empty list.
+        """
+        per_class = self.config.get("finetune_per_class")
+        if per_class is None:
+            if self.config.get("stage") == "finetune":
+                logger.warning(
+                    "No data.finetune_per_class cap: finetuning on the "
+                    "full official train split."
+                )
+                return list(official_train_indices)
+            return []
+        return finetune_subset(labels, official_train_indices, per_class, seed)
 
     def _loader(self, dataset, shuffle, drop_last):
         return DataLoader(
@@ -162,7 +217,7 @@ class BasePretrainDataModule(pl.LightningDataModule):
         )
 
     def full_train_dataloader(self):
-        """Augmented loader over the full training pool (no subset)."""
+        """Augmented loader over the full official train split (no subset)."""
         return self._loader(
             self.full_train_dataset, shuffle=True, drop_last=self.config["drop_last"]
         )
@@ -174,14 +229,14 @@ class BasePretrainDataModule(pl.LightningDataModule):
         return self._loader(self.test_dataset, shuffle=False, drop_last=False)
 
     def bank_dataloader(self):
-        """Full training pool with deterministic transform, for feature banks."""
+        """Full official train split with deterministic transform, for banks."""
         return self._loader(
             Subset(self._bank_dataset, self._bank_indices), shuffle=False, drop_last=False
         )
 
 
 class TorchvisionDataModule(BasePretrainDataModule):
-    """DTD / Flowers102 with a fixed full validation partition."""
+    """DTD / Flowers102 with the official ``val`` and ``test`` splits."""
 
     _DATASETS = {"dtd": 47, "flowers102": 102}
 
@@ -190,6 +245,7 @@ class TorchvisionDataModule(BasePretrainDataModule):
         self.config = config
         self.dataset_name = config["dataset"]
         self.num_classes = self._DATASETS[self.dataset_name]
+        self.val_is_test = False
         self.train_transform = train_transform or build_train_transform(config)
         self.valid_transform = build_eval_transform(config)
 
@@ -208,44 +264,35 @@ class TorchvisionDataModule(BasePretrainDataModule):
     def setup(self, stage=None):
         train_full = self._make_dataset("train", self.train_transform)
         eval_train = self._make_dataset("train", self.valid_transform)
+        val_full = self._make_dataset("val", self.valid_transform)
         test_full = self._make_dataset("test", self.valid_transform)
 
         labels = dataset_labels(train_full)
         seed = self.config.get("subset_seed", 123)
         official_train = list(range(len(train_full)))
-        official_test = list(range(len(test_full)))
-        val_indices, pool_indices = split_train_pool(
-            labels, official_train, self.dataset_name, seed
-        )
-        finetune_indices = finetune_subset(
-            labels, pool_indices, self.config.get("finetune_per_class"), seed
-        )
-        subset_indices = stratified_subset(
-            [labels[index] for index in pool_indices],
-            self.config.get("per_class"),
-            seed=seed,
-        )
-        subset_indices = [pool_indices[index] for index in subset_indices]
+        few_shot_indices = self._resolve_few_shot(labels, official_train, seed)
         active_indices = (
-            finetune_indices if self.config.get("stage") == "finetune" else subset_indices
+            few_shot_indices if self.config.get("stage") == "finetune" else official_train
         )
 
         self.official_train_indices = official_train
-        self.test_indices = official_test
-        self.val_indices = val_indices
-        self.pool_indices = pool_indices
-        self.subset_indices = subset_indices
-        self.finetune_indices = finetune_indices
+        self.val_indices = list(range(len(val_full)))
+        self.test_indices = list(range(len(test_full)))
+        self.few_shot_indices = few_shot_indices
         self.train_dataset = Subset(train_full, active_indices)
-        self.full_train_dataset = Subset(train_full, pool_indices)
-        self.val_dataset = Subset(eval_train, val_indices)
-        self.test_dataset = Subset(test_full, official_test)
+        self.full_train_dataset = Subset(train_full, official_train)
+        self.val_dataset = Subset(val_full, self.val_indices)
+        self.test_dataset = Subset(test_full, self.test_indices)
         self._bank_dataset = eval_train
-        self._bank_indices = pool_indices
+        self._bank_indices = official_train
 
 
 class CUBDataModule(BasePretrainDataModule):
-    """CUB-200-2011 with the official train/test split."""
+    """CUB-200-2011 with the official train/test split.
+
+    CUB has no official validation split, so validation is the full official
+    test split (``val_is_test=True``).
+    """
 
     def __init__(self, config, train_transform=None):
         super().__init__()
@@ -253,6 +300,7 @@ class CUBDataModule(BasePretrainDataModule):
         self.train_transform = train_transform or build_train_transform(config)
         self.valid_transform = build_eval_transform(config)
         self.num_classes = None
+        self.val_is_test = True
 
     def _split_indices(self, dataset):
         """Return ``(train_indices, test_indices)`` for the official CUB split."""
@@ -286,41 +334,37 @@ class CUBDataModule(BasePretrainDataModule):
         eval_full = ImageFolder(self.config["root"], transform=self.valid_transform)
         official_train, official_test = self._split_indices(train_full)
 
+        logger.warning(
+            "No official validation split for cub: "
+            "using the full test split as validation."
+        )
+
         label_lookup = {index: train_full.targets[index] for index in official_train}
         seed = self.config.get("subset_seed", 123)
-        val_indices, pool_indices = split_train_pool(
-            label_lookup, official_train, "cub", seed
-        )
-        finetune_indices = finetune_subset(
-            label_lookup, pool_indices, self.config.get("finetune_per_class"), seed
-        )
-        subset_indices = stratified_subset(
-            [train_full.targets[index] for index in pool_indices],
-            self.config.get("per_class"),
-            seed=seed,
-        )
-        subset_indices = [pool_indices[index] for index in subset_indices]
+        few_shot_indices = self._resolve_few_shot(label_lookup, official_train, seed)
         active_indices = (
-            finetune_indices if self.config.get("stage") == "finetune" else subset_indices
+            few_shot_indices if self.config.get("stage") == "finetune" else official_train
         )
 
         self.official_train_indices = official_train
         self.test_indices = official_test
-        self.val_indices = val_indices
-        self.pool_indices = pool_indices
-        self.subset_indices = subset_indices
-        self.finetune_indices = finetune_indices
+        self.val_indices = list(official_test)
+        self.few_shot_indices = few_shot_indices
         self.train_dataset = Subset(train_full, active_indices)
-        self.full_train_dataset = Subset(train_full, pool_indices)
-        self.val_dataset = Subset(eval_full, val_indices)
+        self.full_train_dataset = Subset(train_full, official_train)
+        self.val_dataset = Subset(eval_full, self.val_indices)
         self.test_dataset = Subset(eval_full, official_test)
         self.num_classes = len(train_full.classes)
         self._bank_dataset = eval_full
-        self._bank_indices = pool_indices
+        self._bank_indices = official_train
 
 
 class CIFAR100DataModule(BasePretrainDataModule):
-    """CIFAR-100 with a fixed full validation partition from official train."""
+    """CIFAR-100 with the official train/test split.
+
+    CIFAR-100 has no official validation split, so validation is the full
+    official test split (``val_is_test=True``).
+    """
 
     def __init__(self, config, train_transform=None):
         super().__init__()
@@ -328,6 +372,7 @@ class CIFAR100DataModule(BasePretrainDataModule):
         self.train_transform = train_transform or build_train_transform(config)
         self.valid_transform = build_eval_transform(config)
         self.num_classes = 100
+        self.val_is_test = True
 
     def _make_dataset(self, train, transform):
         return CIFAR100(
@@ -346,34 +391,27 @@ class CIFAR100DataModule(BasePretrainDataModule):
         seed = self.config.get("subset_seed", 123)
         official_train = list(range(len(labels)))
         official_test = list(range(len(test_full)))
-        val_indices, pool_indices = split_train_pool(
-            labels, official_train, "cifar100", seed
+
+        logger.warning(
+            "No official validation split for cifar100: "
+            "using the full test split as validation."
         )
-        finetune_indices = finetune_subset(
-            labels, pool_indices, self.config.get("finetune_per_class"), seed
-        )
-        subset_indices = stratified_subset(
-            [labels[index] for index in pool_indices],
-            self.config.get("per_class"),
-            seed=seed,
-        )
-        subset_indices = [pool_indices[index] for index in subset_indices]
+
+        few_shot_indices = self._resolve_few_shot(labels, official_train, seed)
         active_indices = (
-            finetune_indices if self.config.get("stage") == "finetune" else subset_indices
+            few_shot_indices if self.config.get("stage") == "finetune" else official_train
         )
 
         self.official_train_indices = official_train
         self.test_indices = official_test
-        self.val_indices = val_indices
-        self.pool_indices = pool_indices
-        self.subset_indices = subset_indices
-        self.finetune_indices = finetune_indices
+        self.val_indices = list(official_test)
+        self.few_shot_indices = few_shot_indices
         self.train_dataset = Subset(train_full, active_indices)
-        self.full_train_dataset = Subset(train_full, pool_indices)
-        self.val_dataset = Subset(eval_train_full, val_indices)
+        self.full_train_dataset = Subset(train_full, official_train)
+        self.val_dataset = Subset(test_full, self.val_indices)
         self.test_dataset = Subset(test_full, official_test)
         self._bank_dataset = eval_train_full
-        self._bank_indices = pool_indices
+        self._bank_indices = official_train
 
 
 _DATAMODULES = {

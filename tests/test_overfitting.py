@@ -52,54 +52,6 @@ def build_module(**overrides):
     )
 
 
-def test_finetune_module_can_mix_training_batches(monkeypatch):
-    module = build_module(mixup_alpha=0.3, mix_prob=1.0)
-    batch = (torch.randn(4, 3, 8, 8), torch.tensor([0, 1, 2, 0]))
-
-    mixed = []
-    original_forward = module.mixup.forward
-
-    def recording_forward(x, y):
-        mixed.append(True)
-        return original_forward(x, y)
-
-    monkeypatch.setattr(module.mixup, "forward", recording_forward)
-    module.train()
-    loss, accuracy = module._shared_step(batch)
-
-    assert mixed == [True]
-    assert torch.isfinite(loss)
-    assert 0.0 <= accuracy.item() <= 1.0
-
-
-def test_mixup_accuracy_uses_the_mixed_target_and_a_distinct_metric(monkeypatch):
-    module = build_module(mixup_alpha=0.3, mix_prob=1.0)
-    images = torch.randn(4, 3, 8, 8)
-    soft_labels = torch.tensor(
-        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]
-    )
-    monkeypatch.setattr(module.mixup, "forward", lambda x, y: (x, soft_labels))
-    logged = []
-    monkeypatch.setattr(
-        module,
-        "log",
-        lambda name, value, **kwargs: logged.append((name, value, kwargs)),
-    )
-
-    module.train()
-    module.training_step((images, torch.tensor([0, 1, 2, 0])), 0)
-
-    names = [name for name, _, _ in logged]
-    assert "train_mixed_acc" in names
-    assert "train_acc" not in names
-    assert all(kwargs["on_step"] is False and kwargs["on_epoch"] is True
-               for _, _, kwargs in logged)
-    assert all(kwargs["batch_size"] == 4 for _, _, kwargs in logged)
-    expected = (module(images).argmax(-1) == soft_labels.argmax(-1)).float().mean()
-    mixed = next(value for name, value, _ in logged if name == "train_mixed_acc")
-    assert mixed == pytest.approx(expected)
-
-
 def test_layer_decay_assigns_early_stages_a_lower_learning_rate():
     module = SupervisedModule(
         student=TinyStagedStudent(),
@@ -149,7 +101,8 @@ def test_cub_pretraining_uses_every_train_image():
         cub_root = make_cub_root(Path(tmp), num_classes=2)
         dm = CUBDataModule(make_cub_config(cub_root))
         dm.setup()
-        assert len(dm.train_dataset) == 10
-        assert len(dm.full_train_dataset) == 10
+        assert len(dm.train_dataset) == 20  # full official train split
+        assert dm.train_dataset.indices == dm.official_train_indices
+        assert len(dm.full_train_dataset) == 20
         assert len(list(dm.full_train_dataloader())) >= 1
-        assert len(dm.val_dataset) == 10
+        assert len(dm.val_dataset) == 20  # full official test split as validation

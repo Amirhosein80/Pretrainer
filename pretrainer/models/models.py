@@ -11,7 +11,6 @@ import torch
 import torch._dynamo
 import torch.nn as nn
 import torch.nn.functional as F
-import torchvision.transforms.v2 as v2
 from huggingface_hub import hf_hub_download
 from pytorch_lightning import LightningModule
 from timm.models import load_checkpoint
@@ -245,7 +244,7 @@ class KDPretrainModule(CompiledLightningModule):
         self.pca_save_path = Path(pca_save_path) if pca_save_path is not None else None
 
     def on_fit_start(self):
-        """Refit the teacher PCA from the datamodule and freeze it."""
+        """Refit the teacher PCA on the full official train bank and freeze it."""
         pca_config = self.hparams.get("pca")
         if pca_config is None or not pca_config.get("enabled", True):
             return
@@ -350,15 +349,21 @@ class KDPretrainModule(CompiledLightningModule):
                 del state_dict[key]
 
     def load_state_dict(self, state_dict, strict=True, **kwargs):
-        """Load student weights; strictness applies only to student parameters."""
+        """Load student weights; strictness applies only to student parameters.
+
+        Teacher weights are always rebuilt from pretrained weights and frozen
+        PCA buffers are refit at every ``trainer.fit()``; checkpoints may
+        carry both, and neither is loaded nor checked here.
+        """
         cleaned = self._clean_state_keys(state_dict)
+        excluded = ("teacher.", "pca.")
         student_state = {
-            key: value for key, value in cleaned.items() if not key.startswith("teacher.")
+            key: value for key, value in cleaned.items() if not key.startswith(excluded)
         }
         expected = {
             key: value
             for key, value in self.state_dict().items()
-            if not key.startswith("teacher.")
+            if not key.startswith(excluded)
         }
         missing = sorted(set(expected) - set(student_state))
         unexpected = sorted(set(student_state) - set(expected))
@@ -368,9 +373,9 @@ class KDPretrainModule(CompiledLightningModule):
             )
 
         result = super().load_state_dict(student_state, strict=False, **kwargs)
-        missing = [key for key in result.missing_keys if not key.startswith("teacher.")]
+        missing = [key for key in result.missing_keys if not key.startswith(excluded)]
         unexpected = [
-            key for key in result.unexpected_keys if not key.startswith("teacher.")
+            key for key in result.unexpected_keys if not key.startswith(excluded)
         ]
         return _IncompatibleKeys(missing, unexpected)
 
@@ -459,18 +464,9 @@ class SupervisedModule(CompiledLightningModule):
         default_smoothing = 0.1 if mode == "finetune" else 0.0
         self.label_smoothing = float(cfg.get("label_smoothing", default_smoothing))
         self.dropout_p = float(cfg.get("dropout", 0.0))
-        self.mixup_alpha = float(cfg.get("mixup_alpha", 0.0))
-        self.mix_prob = float(cfg.get("mix_prob", 1.0))
         self.layer_decay = float(cfg.get("layer_decay", 1.0))
         self.freeze_backbone = mode == "probe" or bool(cfg.get("freeze_backbone", False))
 
-        if self.mixup_alpha > 0 and self.mix_prob > 0:
-            self.mixup = v2.RandomApply(
-                [v2.MixUp(alpha=self.mixup_alpha, num_classes=self.num_classes)],
-                p=self.mix_prob,
-            )
-        else:
-            self.mixup = None
         if self.freeze_backbone:
             self.student.requires_grad_(False)
             self.student.eval()
@@ -501,13 +497,9 @@ class SupervisedModule(CompiledLightningModule):
     def _shared_step(self, batch):
         """Return loss and accuracy against the labels used by the loss."""
         x, y = batch
-        y_target = y
-        if self.training and self.mixup is not None:
-            x, y_target = self.mixup(x, y)
         logits = self(x)
-        loss = F.cross_entropy(logits, y_target, label_smoothing=self.label_smoothing)
-        target_labels = y_target.argmax(-1) if y_target.ndim > 1 else y_target
-        accuracy = (logits.argmax(-1) == target_labels).float().mean()
+        loss = F.cross_entropy(logits, y, label_smoothing=self.label_smoothing)
+        accuracy = (logits.argmax(-1) == y).float().mean()
         return loss, accuracy
 
     def training_step(self, batch, batch_idx):
@@ -515,11 +507,7 @@ class SupervisedModule(CompiledLightningModule):
         trainer = getattr(self, "_trainer", None)
         if trainer is not None and trainer.sanity_checking:
             return loss
-        metric = (
-            "train_mixed_acc"
-            if self.training and self.mixup is not None
-            else "train_acc"
-        )
+        metric = "train_acc"
         size = batch[0].shape[0]
         self.log(
             "train_loss", loss, on_step=False, on_epoch=True,

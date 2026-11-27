@@ -5,14 +5,15 @@ experiment: kd_flowers102
 data:
   dataset: flowers102
   root: data
-  image_size: 256
+  image_size: 224
   batch_size: 64
   num_workers: 8
   pin_memory: true
   drop_last: true
   mean: [0.485, 0.456, 0.406]
   std: [0.229, 0.224, 0.225]
-  finetune_per_class: null
+  crop_scale: [0.5, 1.0]
+  finetune_per_class: 10
   subset_seed: 123
 
 model:
@@ -35,22 +36,17 @@ model:
     whitening_alpha: 0.0
 
 finetune:
-  max_epochs: 20
-  warmup_epochs: 1
+  max_epochs: 100
+  warmup_epochs: 5
   lr_head: 0.0005
   backbone_lr_mult: 0.1
   weight_decay: 0.1
   label_smoothing: 0.1
   dropout: 0.2
-  mixup_alpha: 0.2
-  mix_prob: 1.0
   layer_decay: 0.75
   gradient_clip_val: 5.0
   early_stopping:
-    monitor: val_loss
-    mode: min
-    patience: 4
-    min_delta: 0.001
+    enabled: false
 
 probe:
   max_epochs: 15
@@ -59,8 +55,6 @@ probe:
   weight_decay: 0.1
   label_smoothing: 0.05
   dropout: 0.1
-  mixup_alpha: 0.2
-  mix_prob: 0.5
   gradient_clip_val: 5.0
   early_stopping:
     monitor: val_loss
@@ -69,14 +63,16 @@ probe:
     min_delta: 0.001
 
 trainer:
-  max_epochs: 500
+  max_epochs: 200
   accelerator: gpu
   precision: bf16-mixed
   gradient_clip_val: 5.0
   seed: 42
   early_stopping:
-    patience: 25
-    min_delta: 0.0002
+    enabled: false
+
+diagnostics:
+  overfit_monitor: false
 
 compile:
   enabled: true
